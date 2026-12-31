@@ -1,0 +1,942 @@
+#!/usr/bin/env python3
+"""padmouse - control the Linux desktop with an Xbox controller.
+
+Reads gamepads from /dev/input (evdev) and creates a virtual mouse and
+keyboard through /dev/uinput. That happens below the display server, so it
+works the same on Wayland and X11, on any desktop. Standard library only.
+"""
+
+import argparse
+import configparser
+import errno
+import fcntl
+import math
+import os
+import re
+import select
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+__version__ = "1.0.0"
+
+DEFAULT_CONFIG = """\
+# padmouse configuration. Restart padmouse after editing.
+
+[general]
+# Hide the controller from other programs while desktop control is on, so
+# they don't react to it too. Always released while paused.
+grab = yes
+# Buzz the controller on toggle: long = paused, short = resumed.
+rumble = yes
+notifications = yes
+
+[pointer]
+# Pixels per second with the stick fully tilted.
+speed = 1500
+# 1 = linear. Higher gives finer control near the center.
+curve = 2.0
+# Fraction of stick travel to ignore. Raise it if the cursor drifts.
+deadzone = 0.15
+# Speed multiplier while a "precision" button is held.
+precision = 0.3
+# Wheel notches per second at full tilt.
+scroll_speed = 15
+natural_scroll = no
+# How far a trigger must be pulled to click (0-1).
+trigger_threshold = 0.4
+
+[combos]
+# Hold the buttons together, in any order.
+# "toggle" pauses/resumes padmouse and is the only thing active while paused.
+toggle = view+menu
+keyboard = view+y
+
+[buttons]
+# Buttons: a b x y lb rb lt rt view menu guide l3 r3 up down left right
+# Actions: mouse_left mouse_right mouse_middle precision none,
+#          or a key / shortcut such as enter, f5, leftctrl+c
+rt = mouse_left
+lt = mouse_right
+r3 = mouse_middle
+lb = precision
+a = enter
+b = esc
+x = backspace
+y = space
+up = up
+down = down
+left = left
+right = right
+
+[keyboard]
+# Command that toggles an on-screen keyboard. Empty = detect automatically.
+command =
+"""
+
+# --- Linux input constants (linux/input-event-codes.h) ---------------------
+
+EV_SYN, EV_KEY, EV_REL, EV_ABS, EV_FF = 0x00, 0x01, 0x02, 0x03, 0x15
+SYN_REPORT, SYN_DROPPED = 0, 3
+REL_X, REL_Y, REL_HWHEEL, REL_WHEEL = 0x00, 0x01, 0x06, 0x08
+REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES = 0x0B, 0x0C
+ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ = range(6)
+ABS_GAS, ABS_BRAKE, ABS_HAT0X, ABS_HAT0Y = 0x09, 0x0A, 0x10, 0x11
+KEY_MAX, ABS_MAX = 0x2FF, 0x3F
+BTN_SOUTH = 0x130
+FF_RUMBLE = 0x50
+
+MOUSE_BUTTONS = {"mouse_left": 0x110, "mouse_right": 0x111, "mouse_middle": 0x112}
+
+PAD_BUTTONS = {
+    0x130: "a", 0x131: "b", 0x133: "x", 0x134: "y",
+    0x136: "lb", 0x137: "rb",
+    0x13A: "view", 0x13B: "menu", 0x13C: "guide", 0x13D: "l3", 0x13E: "r3",
+    158: "view",  # KEY_BACK: View on some Xbox pads over Bluetooth
+    0x220: "up", 0x221: "down", 0x222: "left", 0x223: "right",
+    # BTN_TRIGGER_HAPPY1-4: d-pad of wireless Xbox 360 pads
+    0x2C0: "left", 0x2C1: "right", 0x2C2: "up", 0x2C3: "down",
+}
+DIGITAL_TRIGGERS = {0x138: "lt", 0x139: "rt"}
+BUTTON_NAMES = set(PAD_BUTTONS.values()) | {"lt", "rt"}
+
+
+def _key_codes():
+    keys = {
+        "esc": 1, "minus": 12, "equal": 13, "backspace": 14, "tab": 15,
+        "leftbrace": 26, "rightbrace": 27, "enter": 28, "leftctrl": 29,
+        "semicolon": 39, "apostrophe": 40, "grave": 41, "leftshift": 42,
+        "backslash": 43, "comma": 51, "dot": 52, "slash": 53,
+        "rightshift": 54, "leftalt": 56, "space": 57, "capslock": 58,
+        "f11": 87, "f12": 88, "rightctrl": 97, "sysrq": 99, "rightalt": 100,
+        "home": 102, "up": 103, "pageup": 104, "left": 105, "right": 106,
+        "end": 107, "down": 108, "pagedown": 109, "insert": 110,
+        "delete": 111, "mute": 113, "volumedown": 114, "volumeup": 115,
+        "pause": 119, "leftmeta": 125, "rightmeta": 126, "menu": 127,
+        "back": 158, "forward": 159, "nextsong": 163, "playpause": 164,
+        "previoussong": 165,
+        "ctrl": 29, "shift": 42, "alt": 56, "meta": 125, "super": 125,
+    }
+    for start, row in ((2, "1234567890"), (16, "qwertyuiop"),
+                       (30, "asdfghjkl"), (44, "zxcvbnm")):
+        keys.update({char: start + i for i, char in enumerate(row)})
+    keys.update({"f%d" % n: 58 + n for n in range(1, 11)})
+    return keys
+
+
+KEYS = _key_codes()
+
+# --- ioctl numbers (asm-generic/ioctl.h) -----------------------------------
+
+
+def _ioc(direction, kind, number, size):
+    return direction << 30 | size << 16 | ord(kind) << 8 | number
+
+
+def _iow(kind, number, size):
+    return _ioc(1, kind, number, size)
+
+
+def _ior(kind, number, size):
+    return _ioc(2, kind, number, size)
+
+
+EVENT = struct.Struct("@llHHi")
+UI_DEV_CREATE, UI_DEV_DESTROY = _ioc(0, "U", 1, 0), _ioc(0, "U", 2, 0)
+UI_DEV_SETUP = _iow("U", 3, 92)
+UI_SET_EVBIT, UI_SET_KEYBIT, UI_SET_RELBIT = (_iow("U", n, 4) for n in (100, 101, 102))
+EVIOCGRAB = _iow("E", 0x90, 4)
+
+
+def log(message):
+    print("padmouse: " + message, file=sys.stderr, flush=True)
+
+
+# --- configuration ---------------------------------------------------------
+
+
+class ConfigError(Exception):
+    pass
+
+
+class Config:
+    def __init__(self, text=""):
+        parser = configparser.ConfigParser(
+            interpolation=None, inline_comment_prefixes=("#",))
+        parser.read_string(DEFAULT_CONFIG)
+        try:
+            parser.read_string(text)
+            general, pointer = parser["general"], parser["pointer"]
+            self.grab = general.getboolean("grab")
+            self.rumble = general.getboolean("rumble")
+            self.notifications = general.getboolean("notifications")
+            self.speed = pointer.getfloat("speed")
+            self.curve = pointer.getfloat("curve")
+            self.deadzone = pointer.getfloat("deadzone")
+            self.precision = pointer.getfloat("precision")
+            self.scroll_speed = pointer.getfloat("scroll_speed")
+            self.natural_scroll = pointer.getboolean("natural_scroll")
+            self.trigger_threshold = pointer.getfloat("trigger_threshold")
+        except (configparser.Error, ValueError) as error:
+            raise ConfigError(str(error))
+        if not 0 <= self.deadzone < 1:
+            raise ConfigError("deadzone must be at least 0 and below 1")
+        if not 0 < self.trigger_threshold <= 1:
+            raise ConfigError("trigger_threshold must be above 0 and at most 1")
+        if self.curve <= 0:
+            raise ConfigError("curve must be above 0")
+
+        self.keyboard_command = parser["keyboard"]["command"].strip()
+        self.combos = {}
+        for name, value in parser["combos"].items():
+            if name not in ("toggle", "keyboard"):
+                raise ConfigError("unknown combo '%s'" % name)
+            if value.strip().lower() in ("", "none"):
+                continue
+            buttons = frozenset(b.strip() for b in value.lower().split("+"))
+            if buttons - BUTTON_NAMES:
+                raise ConfigError("unknown button in combo '%s'" % value)
+            self.combos[name] = buttons
+        self.buttons = {}
+        for button, action in parser["buttons"].items():
+            if button not in BUTTON_NAMES:
+                raise ConfigError("unknown button '%s'" % button)
+            self.buttons[button] = self._parse_action(action.strip().lower())
+
+    @staticmethod
+    def _parse_action(action):
+        """Return "precision" or a tuple of key codes."""
+        if action in ("", "none"):
+            return ()
+        if action == "precision":
+            return action
+        if action in MOUSE_BUTTONS:
+            return (MOUSE_BUTTONS[action],)
+        try:
+            return tuple(KEYS[key.strip()] for key in action.split("+"))
+        except KeyError as error:
+            raise ConfigError("unknown key %s in '%s'" % (error, action))
+
+
+def config_path():
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(base, "padmouse", "config.ini")
+
+
+def load_config(path):
+    if not os.path.exists(path):
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as file:
+            file.write(DEFAULT_CONFIG)
+        log("wrote default config to " + path)
+    with open(path, encoding="utf-8") as file:
+        return Config(file.read())
+
+
+# --- devices ---------------------------------------------------------------
+
+
+class VirtualDevice:
+    """A uinput device that emits key and relative-motion events."""
+
+    def __init__(self, name, keys, rels=()):
+        self.fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_KEY)
+            for key in keys:
+                fcntl.ioctl(self.fd, UI_SET_KEYBIT, key)
+            if rels:
+                fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_REL)
+                for rel in rels:
+                    fcntl.ioctl(self.fd, UI_SET_RELBIT, rel)
+            # struct uinput_setup: bus (virtual), vendor, product, version, name
+            fcntl.ioctl(self.fd, UI_DEV_SETUP, struct.pack(
+                "@4H80sI", 0x06, 0x7061, 0x646D, 1, name.encode(), 0))
+            fcntl.ioctl(self.fd, UI_DEV_CREATE)
+        except OSError:
+            os.close(self.fd)
+            raise
+
+    def emit(self, kind, *events):
+        data = b"".join(EVENT.pack(0, 0, kind, code, value) for code, value in events)
+        os.write(self.fd, data + EVENT.pack(0, 0, EV_SYN, SYN_REPORT, 0))
+
+    def close(self):
+        fcntl.ioctl(self.fd, UI_DEV_DESTROY)
+        os.close(self.fd)
+
+
+class Output:
+    """The virtual mouse and keyboard."""
+
+    def __init__(self):
+        self.mouse = VirtualDevice(
+            "padmouse mouse", range(0x110, 0x115),
+            (REL_X, REL_Y, REL_WHEEL, REL_HWHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES))
+        try:
+            # The full low range is what makes udev classify it as a keyboard.
+            self.keyboard = VirtualDevice(
+                "padmouse keyboard", sorted(set(range(1, 128)) | set(KEYS.values())))
+        except OSError:
+            self.mouse.close()
+            raise
+
+    def key(self, code, pressed):
+        device = self.mouse if code >= 0x110 else self.keyboard
+        device.emit(EV_KEY, (code, int(pressed)))
+
+    def rel(self, *events):
+        events = [event for event in events if event[1]]
+        if events:
+            self.mouse.emit(EV_REL, *events)
+
+    def close(self):
+        self.mouse.close()
+        self.keyboard.close()
+
+
+class NotAGamepad(Exception):
+    pass
+
+
+class Gamepad:
+    """A physical controller, normalized to named buttons and two sticks."""
+
+    def __init__(self, path, threshold=0.4, rumble=True):
+        self.path = path
+        self.threshold = threshold
+        self.held = set()
+        self.grabbed = False
+        self.effects = {}
+        self.writable = True
+        flags = os.O_NONBLOCK | os.O_CLOEXEC
+        try:
+            self.fd = os.open(path, os.O_RDWR | flags)
+        except PermissionError:
+            self.fd = os.open(path, os.O_RDONLY | flags)
+            self.writable = False
+        try:
+            self._identify()
+            for _ in self.resync():
+                pass
+        except BaseException:
+            os.close(self.fd)
+            raise
+        if rumble and self.writable:
+            self._upload_rumble()
+
+    def fileno(self):
+        return self.fd
+
+    def _read(self, number, size):
+        return fcntl.ioctl(self.fd, _ior("E", number, size), bytes(size))
+
+    def _bits(self, number, maximum):
+        data = self._read(number, maximum // 8 + 1)
+        # Kernel bitmaps are arrays of native longs.
+        if sys.byteorder == "big":
+            size = struct.calcsize("@l")
+            data = b"".join(data[i:i + size][::-1] for i in range(0, len(data), size))
+        value = int.from_bytes(data, "little")
+        return {bit for bit in range(maximum + 1) if value >> bit & 1}
+
+    def _identify(self):
+        keys = self._bits(0x20 + EV_KEY, KEY_MAX)
+        axes = self._bits(0x20 + EV_ABS, ABS_MAX)
+        _, vendor, product, _ = struct.unpack("@4H", self._read(0x02, 8))
+        if BTN_SOUTH not in keys or not {ABS_X, ABS_Y} <= axes:
+            raise NotAGamepad
+        # Steam Input's virtual pads mirror a real one; using both would double up.
+        if (vendor, product) == (0x28DE, 0x11FF):
+            raise NotAGamepad
+        self.name = self._read(0x06, 256).split(b"\0")[0].decode(errors="replace")
+
+        self.buttons = dict(PAD_BUTTONS)
+        if {ABS_RX, ABS_RY} <= axes:
+            right, triggers = (ABS_RX, ABS_RY), (ABS_Z, ABS_RZ)
+        else:
+            right, triggers = (ABS_Z, ABS_RZ), ()
+        if {ABS_GAS, ABS_BRAKE} <= axes:  # Xbox pads over Bluetooth
+            triggers = (ABS_BRAKE, ABS_GAS)
+        self.triggers = {}
+        if triggers and set(triggers) <= axes:
+            self.triggers = dict(zip(triggers, ("lt", "rt")))
+        else:
+            self.buttons.update(DIGITAL_TRIGGERS)
+        self.stick_axes = [axis for axis in (ABS_X, ABS_Y) + right if axis in axes]
+        self.left_axes, self.right_axes = (ABS_X, ABS_Y), right
+        self.hats = {axis: names for axis, names in
+                     ((ABS_HAT0X, ("left", "right")), (ABS_HAT0Y, ("up", "down")))
+                     if axis in axes}
+        self.values = {}
+        self.ranges = {}
+        for axis in list(self.triggers) + self.stick_axes + list(self.hats):
+            _, low, high, *_ = struct.unpack("@6i", self._read(0x40 + axis, 24))
+            self.ranges[axis] = (low, high if high > low else low + 1)
+
+    def _axis(self, axis, raw):
+        """Update one axis and return the button changes it causes."""
+        if axis in self.hats:
+            low, high = self.hats[axis]
+            return self._button(low, raw < 0) + self._button(high, raw > 0)
+        if axis not in self.ranges:
+            return []
+        low, high = self.ranges[axis]
+        position = (raw - low) / (high - low)
+        if axis in self.triggers:
+            name = self.triggers[axis]
+            # Release a little below the press point so it can't chatter.
+            limit = self.threshold * (0.75 if name in self.held else 1)
+            return self._button(name, position >= limit)
+        self.values[axis] = position * 2 - 1
+        return []
+
+    def _button(self, name, pressed):
+        if pressed == (name in self.held):
+            return []
+        (self.held.add if pressed else self.held.discard)(name)
+        return [(name, pressed)]
+
+    def resync(self):
+        """Yield changes after re-reading the full state.
+
+        Used at startup and when the kernel reports dropped events.
+        """
+        down = {self.buttons[k] for k in self._bits(0x18, KEY_MAX) if k in self.buttons}
+        for name in sorted(set(self.buttons.values()) - down):
+            # D-pad directions may come from the hat instead; handled below.
+            if not (self.hats and name in ("up", "down", "left", "right")):
+                yield from self._button(name, False)
+        for name in sorted(down):
+            yield from self._button(name, True)
+        for axis in self.ranges:
+            raw = struct.unpack("@6i", self._read(0x40 + axis, 24))[0]
+            yield from self._axis(axis, raw)
+
+    def read(self):
+        """Yield pending (button, pressed) changes. Raises OSError on unplug.
+
+        `held` is updated in step with what is yielded, so a combo tapped fast
+        enough to arrive in a single read is still seen as held together.
+        """
+        try:
+            data = os.read(self.fd, EVENT.size * 64)
+        except BlockingIOError:
+            return
+        if not data:
+            raise OSError(errno.ENODEV, "device closed")
+        for _, _, kind, code, value in EVENT.iter_unpack(data):
+            if kind == EV_KEY and code in self.buttons and value != 2:
+                yield from self._button(self.buttons[code], bool(value))
+            elif kind == EV_ABS:
+                yield from self._axis(code, value)
+            elif kind == EV_SYN and code == SYN_DROPPED:
+                yield from self.resync()
+
+    def stick(self, axes, deadzone):
+        """Return (x, y), radially deadzoned and rescaled to the unit circle."""
+        x, y = (self.values.get(axis, 0.0) for axis in axes)
+        length = math.hypot(x, y)
+        if length <= deadzone:
+            return 0.0, 0.0
+        scale = min(1.0, (length - deadzone) / (1 - deadzone)) / length
+        return x * scale, y * scale
+
+    def grab(self, enabled):
+        if enabled != self.grabbed:
+            fcntl.ioctl(self.fd, EVIOCGRAB, int(enabled))
+            self.grabbed = enabled
+
+    def _upload_rumble(self):
+        # struct ff_effect: the union after the header is pointer-aligned.
+        size = 16 + (32 if struct.calcsize("P") == 8 else 28)
+        for name, strength, duration in (("paused", 0xC000, 450), ("resumed", 0x8000, 150)):
+            effect = bytearray(size)
+            struct.pack_into("@HhHHHHH", effect, 0, FF_RUMBLE, -1, 0, 0, 0, duration, 0)
+            struct.pack_into("@HH", effect, 16, strength, strength)
+            try:
+                fcntl.ioctl(self.fd, _iow("E", 0x80, size), effect)
+            except OSError:
+                return  # no rumble support
+            self.effects[name] = struct.unpack_from("@h", effect, 2)[0]
+
+    def rumble(self, name):
+        if name in self.effects:
+            try:
+                os.write(self.fd, EVENT.pack(0, 0, EV_FF, self.effects[name], 1))
+            except OSError:
+                pass
+
+    def close(self):
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+
+
+# --- mapping ---------------------------------------------------------------
+
+
+class Mapper:
+    """Turns controller state into output events. Knows nothing about files."""
+
+    def __init__(self, config, output, on_toggle=None, on_keyboard=None):
+        self.config = config
+        self.output = output
+        self.on_toggle = on_toggle or (lambda paused: None)
+        self.on_keyboard = on_keyboard or (lambda: None)
+        self.paused = False
+        self.active = {}  # (pad, button) -> action currently held down
+        self.remainder = [0.0] * 4
+        self.wheel = [0, 0]
+
+    def set_paused(self, paused):
+        if paused == self.paused:
+            return
+        self.paused = paused
+        self.release()
+        self.on_toggle(paused)
+
+    def button(self, pad, name, pressed):
+        if not pressed:
+            self._end((pad, name))
+            return
+        # Prefer the longest combo when one contains another.
+        combos = sorted(self.config.combos.items(), key=lambda c: -len(c[1]))
+        for combo, buttons in combos:
+            if name in buttons and buttons <= pad.held:
+                if combo == "toggle":
+                    self.set_paused(not self.paused)
+                    return
+                if not self.paused:
+                    self.release(pad)
+                    self.on_keyboard()
+                    return
+        action = self.config.buttons.get(name, ())
+        if self.paused or not action:
+            return
+        self.active[pad, name] = action
+        if action != "precision":
+            for code in action:
+                self.output.key(code, True)
+
+    def _end(self, key):
+        action = self.active.pop(key, ())
+        if action != "precision":
+            for code in reversed(action):
+                self.output.key(code, False)
+
+    def release(self, pad=None):
+        """Let go of everything held, so nothing gets stuck down."""
+        for key in list(self.active):
+            if pad is None or key[0] is pad:
+                self._end(key)
+        self.remainder = [0.0] * 4
+        self.wheel = [0, 0]
+
+    def moving(self, pads):
+        deadzone = self.config.deadzone
+        return not self.paused and any(
+            pad.stick(axes, deadzone) != (0.0, 0.0)
+            for pad in pads for axes in (pad.left_axes, pad.right_axes))
+
+    def _whole(self, index, amount):
+        """Accumulate fractions, so slow movement isn't rounded away."""
+        total = self.remainder[index] + amount
+        whole = int(total)
+        self.remainder[index] = total - whole
+        return whole
+
+    def tick(self, pads, seconds):
+        if self.paused:
+            return
+        config = self.config
+        for pad in pads:
+            x, y = pad.stick(pad.left_axes, config.deadzone)
+            length = math.hypot(x, y)
+            if length:
+                speed = config.speed * length ** (config.curve - 1) * seconds
+                if "precision" in (a for (p, _), a in self.active.items() if p is pad):
+                    speed *= config.precision
+                self.output.rel((REL_X, self._whole(0, x * speed)),
+                                (REL_Y, self._whole(1, y * speed)))
+            x, y = pad.stick(pad.right_axes, config.deadzone)
+            length = math.hypot(x, y)
+            if length:
+                # High-resolution wheel units are 120 per notch.
+                speed = config.scroll_speed * 120 * length ** (config.curve - 1) * seconds
+                if config.natural_scroll:
+                    x, y = -x, -y
+                self._scroll(self._whole(2, x * speed), self._whole(3, -y * speed))
+
+    def _scroll(self, horizontal, vertical):
+        notches = []
+        for index, amount in enumerate((horizontal, vertical)):
+            total = self.wheel[index] + amount
+            notches.append(int(total / 120))
+            self.wheel[index] = total - notches[index] * 120
+        self.output.rel((REL_HWHEEL_HI_RES, horizontal), (REL_WHEEL_HI_RES, vertical),
+                        (REL_HWHEEL, notches[0]), (REL_WHEEL, notches[1]))
+
+
+# --- desktop integration ---------------------------------------------------
+
+
+def run(*command):
+    """Run a command; return its output, or None if it is missing or fails."""
+    try:
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return result.stdout.decode(errors="replace") if result.returncode == 0 else None
+
+
+def spawn(command, shell=False):
+    process = subprocess.Popen(command, shell=shell, stdin=subprocess.DEVNULL,
+                               start_new_session=True)
+    threading.Thread(target=process.wait, daemon=True).start()
+
+
+def notify(title, body=""):
+    run("notify-send", "--app-name=padmouse", "--icon=input-gaming",
+        "--expire-time=2500", title, body)
+
+
+class DBusObject:
+    """Session bus calls through gdbus or busctl, whichever is installed."""
+
+    def __init__(self, service, path, interface):
+        self.target = (service, path, interface)
+
+    def call(self, method, boolean=None):
+        service, path, interface = self.target
+        value = [] if boolean is None else [str(boolean).lower()]
+        if shutil.which("gdbus"):
+            return run("gdbus", "call", "--session", "--dest", service, "--object-path",
+                       path, "--method", interface + "." + method, *value)
+        return run("busctl", "--user", "call", service, path, interface, method,
+                   *(["b"] + value if value else []))
+
+    def get(self, name):
+        """Return a boolean property, or None if it can't be read."""
+        service, path, interface = self.target
+        if shutil.which("gdbus"):
+            result = run("gdbus", "call", "--session", "--dest", service, "--object-path",
+                         path, "--method", "org.freedesktop.DBus.Properties.Get",
+                         interface, name)
+        else:
+            result = run("busctl", "--user", "get-property", service, path, interface, name)
+        return None if result is None else "true" in result
+
+    def set(self, name, value):
+        service, path, interface = self.target
+        value = str(value).lower()
+        if shutil.which("gdbus"):
+            return run("gdbus", "call", "--session", "--dest", service, "--object-path",
+                       path, "--method", "org.freedesktop.DBus.Properties.Set",
+                       interface, name, "<%s>" % value)
+        return run("busctl", "--user", "set-property", service, path, interface,
+                   name, "b", value)
+
+
+def keyboard_kwin():
+    kwin = DBusObject("org.kde.KWin", "/VirtualKeyboard", "org.kde.kwin.VirtualKeyboard")
+    if not kwin.get("available"):
+        return False
+    if kwin.get("visible"):
+        return kwin.set("active", False) is not None
+    if kwin.get("enabled") is False:  # older Plasma has a separate on/off switch
+        kwin.set("enabled", True)
+    return kwin.call("forceActivate") is not None or kwin.set("active", True) is not None
+
+
+def keyboard_gsettings(desktop):
+    for name in ("gnome", "cinnamon"):
+        if name in desktop:
+            schema = ("org.%s.desktop.a11y.applications" % name, "screen-keyboard-enabled")
+            current = run("gsettings", "get", *schema)
+            if current is not None:
+                value = "false" if "true" in current else "true"
+                return run("gsettings", "set", *schema, value) is not None
+    return False
+
+
+def keyboard_squeekboard():
+    osk = DBusObject("sm.puri.OSK0", "/sm/puri/OSK0", "sm.puri.OSK0")
+    visible = osk.get("Visible")
+    return visible is not None and osk.call("SetVisible", not visible) is not None
+
+
+def keyboard_onboard():
+    if not shutil.which("onboard"):
+        return False
+    onboard = DBusObject("org.onboard.Onboard", "/org/onboard/Onboard/Keyboard",
+                         "org.onboard.Onboard.Keyboard")
+    if run("pgrep", "-f", "onboard") is None or onboard.call("ToggleVisible") is None:
+        spawn(["onboard"])
+    return True
+
+
+def keyboard_wvkbd():
+    for name in ("wvkbd-mobintl", "wvkbd-deskintl"):
+        if shutil.which(name):
+            if run("pkill", "-RTMIN", "-x", name) is None:
+                spawn([name])
+            return True
+    return False
+
+
+def keyboard_steam():
+    if not shutil.which("steam") or run("pgrep", "-x", "steam") is None:
+        return False
+    spawn(["steam", "steam://open/keyboard"])
+    return True
+
+
+def toggle_keyboard(config):
+    if config.keyboard_command:
+        spawn(config.keyboard_command, shell=True)
+        return
+    desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
+    if (keyboard_kwin() or keyboard_gsettings(desktop) or keyboard_squeekboard()
+            or keyboard_onboard() or keyboard_wvkbd() or keyboard_steam()):
+        return
+    hint = "Install one, or set a command in " + config_path()
+    if "kde" in desktop:
+        hint = "Choose one in System Settings > Keyboard > Virtual Keyboard."
+    log("no on-screen keyboard found. " + hint)
+    notify("No on-screen keyboard found", hint)
+
+
+# --- daemon ----------------------------------------------------------------
+
+SIGNALS = {"toggle": signal.SIGUSR1, "pause": signal.SIGUSR2,
+           "resume": getattr(signal, "SIGRTMIN", None), "stop": signal.SIGTERM}
+
+
+class Instance:
+    """Lock file that keeps one copy running and records its pid and state."""
+
+    def __init__(self):
+        folder = os.environ.get("XDG_RUNTIME_DIR") or os.path.expanduser("~/.cache")
+        os.makedirs(folder, exist_ok=True)
+        self.fd = os.open(os.path.join(folder, "padmouse.lock"),
+                          os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.owner = True
+        except OSError:
+            self.owner = False
+
+    def write(self, state):
+        os.ftruncate(self.fd, 0)
+        os.pwrite(self.fd, ("%d %s" % (os.getpid(), state)).encode(), 0)
+
+    def read(self):
+        """Return (pid, state) of the running copy, or None."""
+        if self.owner:
+            return None
+        match = re.match(r"(\d+) (\w+)", os.pread(self.fd, 64, 0).decode())
+        return (int(match.group(1)), match.group(2)) if match else None
+
+
+class Daemon:
+    TICK = 1 / 200
+    SCAN = 2.0
+
+    def __init__(self, config, instance):
+        self.config = config
+        self.instance = instance
+        self.pads = {}
+        self.ignored = {}
+        self.requests = []
+        self.output = Output()
+        self.mapper = Mapper(config, self.output, self.toggled, self.keyboard)
+        instance.write("active")
+
+    def background(self, function, *args):
+        # Desktop calls can block, and the pointer must not.
+        threading.Thread(target=function, args=args, daemon=True).start()
+
+    def toggled(self, paused):
+        state = "paused" if paused else "resumed"
+        log(state)
+        self.instance.write("paused" if paused else "active")
+        for pad in self.pads.values():
+            pad.rumble(state)
+        if self.config.notifications:
+            self.background(notify, "Controller mouse " + state)
+
+    def keyboard(self):
+        self.background(toggle_keyboard, self.config)
+
+    def scan(self):
+        try:
+            names = {n for n in os.listdir("/dev/input") if n.startswith("event")}
+        except FileNotFoundError:
+            names = set()
+        self.ignored = {n: i for n, i in self.ignored.items() if n in names}
+        for name in names - set(self.pads):
+            path = "/dev/input/" + name
+            try:
+                inode = os.stat(path).st_ino
+                if self.ignored.get(name) == inode:
+                    continue
+                pad = Gamepad(path, self.config.trigger_threshold, self.config.rumble)
+            except NotAGamepad:
+                self.ignored[name] = inode
+            except OSError:
+                pass  # no access (yet), or already gone; try again next scan
+            else:
+                self.pads[name] = pad
+                log("connected: %s (%s)" % (pad.name, path))
+
+    def drop(self, name):
+        pad = self.pads.pop(name)
+        log("disconnected: " + pad.name)
+        self.mapper.release(pad)
+        pad.close()
+
+    def update_grabs(self):
+        """Grab or release pads, but only while they are at rest.
+
+        Switching mid-press would leave the other program (say, a game) with a
+        button it saw go down and never saw come back up.
+        """
+        want = self.config.grab and not self.mapper.paused
+        for name, pad in list(self.pads.items()):
+            if pad.grabbed == want or pad.held:
+                continue
+            if any(pad.stick(axes, self.config.deadzone) != (0.0, 0.0)
+                   for axes in (pad.left_axes, pad.right_axes)):
+                continue
+            try:
+                pad.grab(want)
+            except OSError as error:
+                if error.errno == errno.ENODEV:
+                    self.drop(name)
+                # EBUSY: another program holds it; retried on the next event
+
+    def handle_requests(self):
+        """Apply queued signals. Returns False when asked to stop."""
+        while self.requests:
+            request = self.requests.pop(0)
+            if request == "stop":
+                return False
+            self.mapper.set_paused(
+                not self.mapper.paused if request == "toggle" else request == "pause")
+        return True
+
+    def run(self):
+        wake_read, wake_write = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+        signal.set_wakeup_fd(wake_write, warn_on_full_buffer=False)
+        for request, number in list(SIGNALS.items()) + [("stop", signal.SIGINT)]:
+            signal.signal(number, lambda *_, r=request: self.requests.append(r))
+        log("running. Press %s to pause or resume." %
+            "+".join(sorted(self.config.combos.get("toggle", ["(no combo set)"]), reverse=True)))
+
+        next_scan = 0.0
+        last_tick = time.monotonic()
+        was_moving = False
+        try:
+            while self.handle_requests():
+                now = time.monotonic()
+                if now >= next_scan:
+                    self.scan()
+                    if not self.pads and next_scan == 0.0:
+                        log("no controller found yet; waiting for one")
+                    next_scan = now + self.SCAN
+                self.update_grabs()
+
+                pads = list(self.pads.values())
+                moving = self.mapper.moving(pads)
+                if moving:
+                    if not was_moving:
+                        last_tick = now - self.TICK
+                    if now - last_tick >= self.TICK:
+                        # Capped so a stall can't fling the pointer.
+                        self.mapper.tick(pads, min(now - last_tick, 0.05))
+                        last_tick = now
+                was_moving = moving
+
+                deadline = min(next_scan, last_tick + self.TICK) if moving else next_scan
+                timeout = max(0.0, deadline - time.monotonic())
+                ready, _, _ = select.select(pads + [wake_read], [], [], timeout)
+                if wake_read in ready:
+                    os.read(wake_read, 512)
+                for name, pad in list(self.pads.items()):
+                    if pad not in ready:
+                        continue
+                    try:
+                        for button, pressed in pad.read():
+                            self.mapper.button(pad, button, pressed)
+                    except OSError:
+                        self.drop(name)
+        finally:
+            self.mapper.release()
+            for pad in self.pads.values():
+                pad.close()
+            self.output.close()
+
+
+def start(args):
+    try:
+        config = load_config(args.config or config_path())
+    except (ConfigError, OSError) as error:
+        log("config error: %s" % error)
+        notify("padmouse config error", str(error))
+        return 1
+    instance = Instance()
+    if not instance.owner:
+        log("already running")
+        return 1
+    try:
+        daemon = Daemon(config, instance)
+    except OSError as error:
+        log("cannot use /dev/uinput: %s" % error.strerror)
+        log("run install.sh to set up access, or see Troubleshooting in the README")
+        notify("padmouse can't start", "No access to /dev/uinput. Run install.sh.")
+        return 1
+    daemon.run()
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="padmouse", description="Control the Linux desktop with an Xbox controller.")
+    parser.add_argument("command", nargs="?", default="run",
+                        choices=["run"] + list(SIGNALS) + ["status", "keyboard"],
+                        help="run (default) starts it; the others control the running copy, "
+                             "except keyboard, which toggles the on-screen keyboard")
+    parser.add_argument("--config", metavar="FILE", help="use this config file")
+    parser.add_argument("--version", action="version", version=__version__)
+    args = parser.parse_args()
+    if not sys.platform.startswith("linux"):
+        sys.exit("padmouse only runs on Linux")
+    if args.command == "run":
+        return start(args)
+    if args.command == "keyboard":
+        try:
+            toggle_keyboard(load_config(args.config or config_path()))
+        except (ConfigError, OSError) as error:
+            log("config error: %s" % error)
+            return 1
+        return 0
+    running = Instance().read()
+    if args.command == "status":
+        print(running[1] if running else "not running")
+        return 0 if running else 1
+    if not running:
+        log("not running")
+        return 1
+    os.kill(running[0], SIGNALS[args.command])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
