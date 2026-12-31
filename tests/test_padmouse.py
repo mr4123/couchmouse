@@ -8,15 +8,21 @@ with a fake uinput controller, and need Linux with access to /dev/uinput and
 import fcntl
 import importlib.machinery
 import importlib.util
+import io
+import json
 import os
 import select
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
+from unittest import mock
 
 sys.dont_write_bytecode = True
 PROGRAM = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "padmouse")
@@ -101,6 +107,21 @@ class MapperTest(unittest.TestCase):
         self.assertEqual(self.calls, ["keyboard"])
         self.assertEqual(self.output.events, [])
 
+    def test_custom_combo_replaces_the_single_button_action(self):
+        self.mapper.config = pm.Config("[buttons]\nlb+a = alt+tab\nlb+a+b = f5\n")
+        self.press("lb", "a")
+        self.lift("a")
+        self.assertEqual(self.output.events, [(56, True), (15, True), (15, False), (56, False)])
+        self.output.events.clear()
+        self.press("a", "b")  # the longer combo wins, and lets go of the shorter
+        self.lift("b", "a", "lb")
+        self.assertEqual(self.output.events[-2:], [(63, True), (63, False)])
+        self.assertEqual(self.mapper.active, {})
+        self.output.events.clear()
+        self.mapper.set_paused(True)
+        self.press("lb", "a")
+        self.assertEqual(self.output.events, [])
+
     def test_slow_movement_accumulates(self):
         self.pad.sticks["left"] = (0.1, 0.0)
         for _ in range(200):
@@ -135,9 +156,157 @@ class ConfigTest(unittest.TestCase):
     def test_mistakes_are_reported(self):
         for text in ("[buttons]\nq = enter", "[buttons]\na = bogus",
                      "[combos]\ntoggle = view+z", "[pointer]\nspeed = fast",
-                     "[pointer]\ndeadzone = 1", "nonsense"):
+                     "[pointer]\ndeadzone = 1", "[pointer]\nspeed = nan", "nonsense",
+                     "[buttons]\nview+menu = a", "[buttons]\na+b = x\nb+a = y",
+                     "[buttons]\na+a = x", "[combos]\nkeyboard = menu+view"):
             with self.subTest(text), self.assertRaises(pm.ConfigError):
                 pm.Config(text)
+
+
+    def test_edit_keeps_comments_and_layout(self):
+        text = ("# mine\n[pointer]\nspeed = 900  # just right\n\n[buttons]\n"
+                "a = enter\nview+a = alt+tab\nview+b = f5\n\n[general]\ngrab = no\n")
+        result = pm.edit_config(text, {
+            "pointer": {"speed": "1200", "curve": "3", "deadzone": "0.15"},
+            "buttons": {"a": "tab", "view+b": "f5", "lb+x": "ctrl+c"},
+            "keyboard": {"command": "my-osk --toggle"}})
+        self.assertEqual(result, (
+            "# mine\n[pointer]\nspeed = 1200  # just right\ncurve = 3\n\n[buttons]\n"
+            "a = tab\nview+b = f5\nlb+x = ctrl+c\n\n[general]\ngrab = no\n"
+            "\n[keyboard]\ncommand = my-osk --toggle\n"))
+        raw = pm.Config(pm.DEFAULT_CONFIG).raw
+        self.assertEqual(pm.edit_config(pm.DEFAULT_CONFIG, raw), pm.DEFAULT_CONFIG)
+
+    def test_edit_rejects_bad_values(self):
+        for wanted in ({"pointer": {"speed": "fast"}}, {"pointer": {"bogus": "1"}},
+                       {"bogus": {"a": "1"}}, {"keyboard": {"command": "x\n[general]"}},
+                       {"keyboard": {"command": "x # y"}}, {"pointer": {"speed": 5}}):
+            with self.subTest(wanted), self.assertRaises(pm.ConfigError):
+                pm.edit_config(pm.DEFAULT_CONFIG, wanted)
+
+
+class SettingsTest(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        environ = mock.patch.dict(os.environ, XDG_RUNTIME_DIR=self.folder.name)
+        environ.start()
+        self.addCleanup(environ.stop)
+        self.path = self.folder.name + "/config.ini"
+        self.server = pm.SettingsServer(self.path)
+        thread = threading.Thread(target=self.server.serve_forever, args=(0.05,))
+        thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(self.server.shutdown)
+
+    def post(self, name, data=None, key="", host=None):
+        request = urllib.request.Request(
+            "http://%s/api/%s" % (self.server.host, name), json.dumps(data or {}).encode(),
+            {"X-Key": key, "Host": host or self.server.host})
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                return response.status, json.load(response)
+        except urllib.error.HTTPError as error:
+            with error:
+                return error.code, json.load(error)
+
+    def test_only_the_page_with_the_token_gets_in(self):
+        token = self.server.token
+        self.assertEqual(self.post("load")[0], 403)
+        self.assertEqual(self.post("load", key=token)[0], 403)
+        status, answer = self.post("claim", {"token": token})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.post("load", key=answer["key"])[0], 200)
+        self.assertEqual(self.post("load", key=answer["key"], host="evil.example")[0], 404)
+        self.assertEqual(self.post("claim", {"token": token})[0], 403, "token works once")
+        self.assertEqual(self.post("nothing", key=answer["key"])[0], 404)
+
+    def test_save_validates_and_reset_backs_up(self):
+        key = self.server.key
+        config = self.post("load", key=key)[1]["config"]
+        config["pointer"]["speed"] = "777"
+        config["buttons"]["view+a"] = "alt+tab"
+        self.assertEqual(self.post("save", {"config": config}, key)[0], 200)
+        saved = pm.load_config(self.path)
+        self.assertEqual(saved.speed, 777)
+        self.assertEqual(saved.mappings, {frozenset(("view", "a")): (56, 15)})
+        config["pointer"]["speed"] = "-1"
+        self.assertEqual(self.post("save", {"config": config}, key)[0], 400)
+        self.assertEqual(pm.load_config(self.path).speed, 777)
+        self.assertEqual(self.post("reset", key=key)[1]["config"]["pointer"]["speed"], "1500")
+        self.assertEqual(pm.load_config(self.path + ".bak").speed, 777)
+
+    def test_broken_file_is_reported_and_replaced_on_save(self):
+        with open(self.path, "w") as file:
+            file.write("[pointer]\nspeed = fast\n")
+        key = self.server.key
+        answer = self.post("load", key=key)[1]
+        self.assertIn("fast", answer["problem"])
+        self.assertEqual(self.post("save", {"config": answer["config"]}, key)[0], 200)
+        self.assertEqual(pm.load_config(self.path).speed, 1500)
+        self.assertTrue(os.path.exists(self.path + ".bak"))
+
+
+class UpdateTest(unittest.TestCase):
+    """Updates against stand-ins for GitHub's answers."""
+
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.marker = self.folder.name + "/installed"
+        self.answers = {}
+        self.tag("v99.1.0", 'touch "%s"' % self.marker)
+        for name, value in (("download", lambda url: self.answers[url]),
+                            ("HERE", "/installed"), ("data_folder", lambda: "/installed")):
+            patch = mock.patch.object(pm, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def tag(self, tag, installer, version="99.1.0", extra=()):
+        self.answers[pm.LATEST_URL] = json.dumps({"tag_name": tag, "body": "News"}).encode()
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode="w:gz") as tar:
+            for name, content in (("padmouse", '__version__ = "%s"\n' % version),
+                                  ("install.sh", installer)) + tuple(extra):
+                info = tarfile.TarInfo("padmouse-99/" + name)
+                info.size = len(content)
+                tar.addfile(info, io.BytesIO(content.encode()))
+        self.answers[pm.ARCHIVE_URL % tag] = data.getvalue()
+
+    def test_only_newer_versions_are_offered(self):
+        self.assertEqual(pm.check_update(), {"version": "99.1.0", "tag": "v99.1.0", "notes": "News"})
+        for tag in ("v0.9", "v" + pm.__version__):
+            self.tag(tag, "")
+            self.assertIsNone(pm.check_update())
+        self.tag("v2/../../x", "")
+        with self.assertRaises(pm.UpdateError):
+            pm.check_update()
+
+    def test_install_runs_the_installer(self):
+        pm.install_update(pm.check_update())
+        self.assertTrue(os.path.exists(self.marker))
+
+    def test_failures_are_reported(self):
+        self.tag("v99.1.0", "echo no password; exit 1")
+        with self.assertRaisesRegex(pm.UpdateError, "no password"):
+            pm.install_update(pm.check_update())
+        self.tag("v99.1.0", 'touch "%s"' % self.marker, version="1.0.0")
+        with self.assertRaisesRegex(pm.UpdateError, "nothing was changed"):
+            pm.install_update(pm.check_update())
+        self.answers[pm.ARCHIVE_URL % "v99.1.0"] = b"junk"
+        with self.assertRaisesRegex(pm.UpdateError, "damaged"):
+            pm.install_update(pm.check_update())
+        with mock.patch.object(pm, "HERE", "/some/checkout"):
+            with self.assertRaisesRegex(pm.UpdateError, "git pull"):
+                pm.install_update(pm.check_update())
+        self.assertFalse(os.path.exists(self.marker))
+
+    def test_archive_cannot_write_outside_its_folder(self):
+        name = "escaped-%d" % os.getpid()
+        self.tag("v99.1.0", "true", extra=[("../../" + name, "x")])
+        pm.install_update(pm.check_update())
+        self.assertFalse(os.path.exists(os.path.join(tempfile.gettempdir(), name)))
 
 
 class FakeController:
@@ -357,6 +526,27 @@ class EndToEndTest(unittest.TestCase):
         self.command("stop")
         self.assertEqual(self.daemon.wait(5), 0)
         self.assertEqual(self.command("status"), "not running")
+
+    def test_reload_applies_new_settings_without_dropping_a_held_click(self):
+        self.pad.trigger(1, 1)
+        self.assertEqual(self.mouse.events(), [(1, LEFT, 1)])
+        with open(self.folder.name + "/padmouse/config.ini", "w") as file:
+            file.write("[buttons]\nview+a = alt+tab\na = f5\n")
+        self.command("reload")
+        self.assertEqual(self.mouse.events(), [])
+        self.pad.trigger(1, 0)
+        self.assertEqual(self.mouse.events(), [(1, LEFT, 0)])
+        self.pad.key(0x130, value=1)
+        self.pad.key(0x130, value=0)
+        self.pad.key(0x13A, 0x130, value=1)
+        self.pad.key(0x130, 0x13A, value=0)
+        self.assertEqual([e[1:] for e in self.keyboard.events()],
+                         [(63, 1), (63, 0), (56, 1), (15, 1), (15, 0), (56, 0)])
+        with open(self.folder.name + "/padmouse/config.ini", "w") as file:
+            file.write("broken")
+        self.command("reload")
+        time.sleep(0.2)
+        self.assertEqual(self.command("status"), "active")
 
     def test_unplug_releases_click_and_replug_reconnects(self):
         self.pad.trigger(1, 1)

@@ -1,0 +1,478 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>padmouse settings</title>
+<link rel="icon" href="data:,">
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#eef0ee, #171a18);
+  --panel: light-dark(#fbfcfb, #212523);
+  --line: light-dark(#d3d8d4, #373d39);
+  --ink: light-dark(#1b201d, #e8ece9);
+  --muted: light-dark(#58625c, #9daaa2);
+  --accent: light-dark(#107c10, #6cc24a);
+  --on-accent: light-dark(#fff, #10160f);
+  --warn: light-dark(#9a3b00, #ffb27a);
+  font: 16px/1.45 system-ui, sans-serif;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); }
+header {
+  position: sticky; top: 0; z-index: 1; background: var(--panel);
+  border-bottom: 1px solid var(--line);
+}
+header > div, main { max-width: 960px; margin: 0 auto; padding: 0 20px; }
+header > div { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding-block: 12px; }
+h1 { font-size: 1.15rem; margin: 0; }
+h2 { font-size: 1.1rem; margin: 34px 0 4px; }
+p { margin: 0; }
+.hint { color: var(--muted); font-size: .9rem; max-width: 62ch; }
+#status { display: flex; align-items: center; gap: 7px; color: var(--muted); }
+#status::before { content: ""; width: 10px; height: 10px; border-radius: 50%; background: var(--muted); }
+#status[data-state=active] { color: var(--accent); }
+#status[data-state=active]::before { background: var(--accent); }
+#status[data-state=paused] { color: var(--warn); }
+#status[data-state=paused]::before { background: var(--warn); }
+#saved { margin-left: auto; color: var(--muted); font-size: .9rem; }
+#message { flex-basis: 100%; color: var(--warn); }
+#message:empty { display: none; }
+main { padding-bottom: 60px; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; margin-top: 12px; }
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 10px 16px; min-height: 58px; }
+.row + .row { border-top: 1px solid var(--line); }
+.row > .name { flex: 1 1 170px; }
+.row > .name small { display: block; color: var(--muted); font-size: .85rem; }
+button, select, input[type=text] {
+  font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line);
+  border-radius: 7px; min-height: 38px; padding: 5px 12px; max-width: 100%;
+}
+button { cursor: pointer; }
+button:hover, select:hover { border-color: var(--muted); }
+button.main { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+button:disabled { opacity: .55; cursor: default; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+input[type=range] { flex: 1 1 220px; height: 38px; accent-color: var(--accent); }
+input[type=checkbox] { width: 24px; height: 24px; accent-color: var(--accent); }
+output { min-width: 6.5ch; text-align: right; font-variant-numeric: tabular-nums; }
+.action { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.mod { padding-inline: 10px; }
+.mod[aria-pressed=true] { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.pick { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.glyph {
+  display: inline-grid; place-items: center; min-width: 30px; height: 30px; padding: 0 7px; margin-right: 10px;
+  border: 1.5px solid var(--glyph, var(--muted)); color: var(--glyph, var(--ink)); border-radius: 15px;
+  font-size: .85rem; font-weight: 650;
+}
+.curve { display: flex; flex-wrap: wrap; align-items: center; gap: 18px; padding: 16px; border-bottom: 1px solid var(--line); }
+.curve svg { width: 150px; height: 110px; flex: none; overflow: visible; }
+.curve path { fill: none; stroke: var(--line); stroke-width: 1.5; }
+.curve path + path { stroke: var(--accent); stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
+.curve p { flex: 1 1 240px; }
+#notes { white-space: pre-wrap; padding: 0 16px 14px; max-height: 240px; overflow: auto; }
+#command { flex: 1 1 260px; min-width: 0; }
+.foot { margin-top: 26px; display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.foot .hint { overflow-wrap: anywhere; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header><div>
+  <h1>padmouse</h1>
+  <span id="status" role="status"></span>
+  <button id="power" hidden></button>
+  <span id="saved" role="status"></span>
+  <p id="message" role="alert"></p>
+</div></header>
+<main id="main" hidden>
+  <h2>Pointer and scrolling</h2>
+  <p class="hint">Changes apply as soon as you let go of a slider.</p>
+  <div class="panel">
+    <div class="curve">
+      <svg viewBox="0 0 150 110" role="img" aria-label="Pointer speed against stick tilt">
+        <path d="M0 0V110H150"/><path id="curve"/>
+      </svg>
+      <p class="hint">How pointer speed (up) follows stick tilt (across). The flat part is the
+        deadzone. A deeper bend gives finer control over small movements.</p>
+    </div>
+    <div id="sliders"></div>
+  </div>
+
+  <h2>Buttons</h2>
+  <p class="hint">What each button does on its own.</p>
+  <div class="panel" id="buttons"></div>
+
+  <h2>Combos</h2>
+  <p class="hint">Buttons pressed together. The pause combo is the only thing padmouse reacts to while paused.</p>
+  <div class="panel" id="combos"></div>
+  <p style="margin-top:12px"><button id="add">Add a combo</button></p>
+
+  <h2>Behavior</h2>
+  <div class="panel" id="general"></div>
+
+  <h2>Updates</h2>
+  <div class="panel">
+    <div class="row">
+      <span class="name"><span id="version"></span><small id="update" role="status"></small></span>
+      <button id="install" class="main" hidden>Install update</button>
+      <button id="check">Check for updates</button>
+    </div>
+    <div id="notes" class="hint" hidden></div>
+  </div>
+
+  <div class="foot">
+    <button id="reset">Reset all settings</button>
+    <span class="hint" id="path"></span>
+  </div>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const BUTTONS = {
+  rt: ["RT", "Right trigger"], lt: ["LT", "Left trigger"],
+  rb: ["RB", "Right bumper"], lb: ["LB", "Left bumper"],
+  a: ["A", "A button", "light-dark(#107c10, #6cc24a)"], b: ["B", "B button", "light-dark(#c0271d, #ff7a70)"],
+  x: ["X", "X button", "light-dark(#1261b5, #6db3ff)"], y: ["Y", "Y button", "light-dark(#8a6100, #f2c230)"],
+  up: ["↑", "D-pad up"], down: ["↓", "D-pad down"], left: ["←", "D-pad left"], right: ["→", "D-pad right"],
+  l3: ["L3", "Left stick press"], r3: ["R3", "Right stick press"],
+  view: ["View", "View (Back)"], menu: ["Menu", "Menu (Start)"], guide: ["Xbox", "Xbox button"],
+};
+const SLIDERS = [
+  ["speed", "Pointer speed", "", 200, 5000, 50, v => v + " px/s"],
+  ["curve", "Acceleration", "Higher is gentler near the center", 1, 4, 0.1, v => v.toFixed(1)],
+  ["deadzone", "Deadzone", "Raise this if the pointer drifts", 0, 0.5, 0.01, percent],
+  ["precision", "Slow pointer speed", "While a “Slow pointer” button is held", 0.05, 1, 0.05, percent],
+  ["scroll_speed", "Scroll speed", "", 1, 60, 1, v => v + " /s"],
+  ["trigger_threshold", "Trigger pull", "How far to pull before it clicks", 0.05, 1, 0.05, percent],
+];
+const SWITCHES = [
+  ["pointer", "natural_scroll", "Natural scrolling", "Content follows the stick"],
+  ["general", "grab", "Hide the controller from games while active", "They see it again when you pause"],
+  ["general", "rumble", "Rumble on pause and resume", ""],
+  ["general", "notifications", "Show notifications", ""],
+];
+const MODS = { ctrl: "Ctrl", shift: "Shift", alt: "Alt", meta: "Super" };
+const ALIASES = { leftctrl: "ctrl", leftshift: "shift", leftalt: "alt", leftmeta: "meta", super: "meta" };
+const KEY_LABELS = {
+  esc: "Escape", up: "Arrow up", down: "Arrow down", left: "Arrow left", right: "Arrow right",
+  pageup: "Page up", pagedown: "Page down", capslock: "Caps lock", sysrq: "Print screen",
+  volumeup: "Volume up", volumedown: "Volume down", mute: "Mute", playpause: "Play / pause",
+  nextsong: "Next track", previoussong: "Previous track", back: "Browser back", forward: "Browser forward",
+  minus: "-", equal: "=", leftbrace: "[", rightbrace: "]", semicolon: ";", apostrophe: "'", grave: "`",
+  backslash: "\\", comma: ",", dot: ".", slash: "/", menu: "Menu key",
+  leftctrl: "Ctrl", leftshift: "Shift", leftalt: "Alt", leftmeta: "Super",
+  rightctrl: "Right Ctrl", rightshift: "Right Shift", rightalt: "Right Alt", rightmeta: "Right Super",
+};
+const MOUSE = { mouse_left: "Left click", mouse_right: "Right click", mouse_middle: "Middle click",
+                precision: "Slow pointer (hold)" };
+
+let key = sessionStorage.getItem("key"), config, keys = [], combos = [], state = "", dead = false;
+
+function percent(v) { return Math.round(v * 100) + "%"; }
+
+function el(tag, props = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [name, value] of Object.entries(props)) {
+    if (name.startsWith("aria-") || name === "style") node.setAttribute(name, value);
+    else node[name] = value;
+  }
+  node.append(...children);
+  return node;
+}
+
+async function api(name, data = {}) {
+  let response;
+  try {
+    response = await fetch("/api/" + name, {
+      method: "POST", headers: { "Content-Type": "application/json", "X-Key": key || "" },
+      body: JSON.stringify(data) });
+  } catch { expire(); throw new Error(""); }
+  const result = await response.json();
+  if (response.status === 403) { expire(); throw new Error(""); }
+  if (!response.ok) throw new Error(result.error);
+  return result;
+}
+
+function expire(text) {
+  if (dead) return;
+  dead = true;
+  $("main").hidden = $("power").hidden = true;
+  $("status").textContent = $("saved").textContent = "";
+  $("status").hidden = true;
+  $("message").textContent = text || "This page has closed. Open padmouse from your app menu again.";
+}
+
+/* --- saving --- */
+
+let timer, saving = Promise.resolve();
+function save() {
+  clearTimeout(timer);
+  $("saved").textContent = "Saving…";
+  timer = setTimeout(() => {
+    saving = saving.then(async () => {
+      const buttons = {};
+      let unfinished = false;
+      for (const name of Object.keys(BUTTONS)) buttons[name] = config.buttons[name] || "none";
+      try {
+        for (const combo of combos) {
+          const names = combo.buttons.filter(Boolean);
+          if (new Set(names).size < 2) { unfinished = true; continue; }
+          const name = names.join("+");
+          if (name in buttons) throw new Error("Not saved: the combo " + name + " is there twice.");
+          buttons[name] = combo.action || "none";
+        }
+        await api("save", { config: { ...config, buttons } });
+        $("message").textContent = "";
+        $("saved").textContent = unfinished ? "Saved, except a combo that needs two buttons" : "Saved";
+      } catch (error) {
+        if (dead) return;
+        $("saved").textContent = "";
+        $("message").textContent = error.message;
+      }
+    });
+  }, 150);
+}
+
+/* --- editors --- */
+
+function parseAction(action) {
+  const parts = action.split("+").map(p => p.trim());
+  const last = parts.pop();
+  const mods = parts.map(p => ALIASES[p] || p);
+  if (!keys.includes(last) && !(last in ALIASES) && !(last in MODS)) return null;
+  if (mods.some(m => !(m in MODS))) return null;
+  const plain = Object.keys(ALIASES).find(a => ALIASES[a] === last && a !== "super");
+  return { mods, key: plain || (last === "super" ? "leftmeta" : last) };
+}
+
+function actionEditor(label, value, change) {
+  const box = el("div", { className: "action" });
+  const kind = el("select", { "aria-label": "Action for " + label });
+  const add = (parent, value, text) => parent.append(el("option", { value, textContent: text }));
+  add(kind, "none", "Nothing");
+  for (const [name, text] of Object.entries(MOUSE)) add(kind, name, text);
+  add(kind, "key", "Key or shortcut");
+  let shortcut = { mods: [], key: "enter" };
+
+  const mods = Object.entries(MODS).map(([name, text]) => {
+    const button = el("button", { className: "mod", textContent: text, "aria-pressed": "false" });
+    button.onclick = () => {
+      shortcut.mods = shortcut.mods.includes(name) ? shortcut.mods.filter(m => m !== name)
+                                                   : [...shortcut.mods, name];
+      update();
+    };
+    button.name = name;
+    return button;
+  });
+  const picker = el("select", { "aria-label": "Key for " + label });
+  for (const name of keys) add(picker, name, KEY_LABELS[name] || name[0].toUpperCase() + name.slice(1));
+  picker.onchange = () => { shortcut.key = picker.value; update(); };
+
+  value = (value || "none").toLowerCase();
+  if (value === "none" || value in MOUSE) kind.value = value;
+  else {
+    const parsed = parseAction(value);
+    if (parsed) { shortcut = parsed; kind.value = "key"; }
+    else { add(kind, value, "Custom: " + value); kind.value = value; }
+  }
+  function show() {
+    for (const button of mods) {
+      button.hidden = kind.value !== "key";
+      button.setAttribute("aria-pressed", shortcut.mods.includes(button.name));
+    }
+    picker.hidden = kind.value !== "key";
+    picker.value = shortcut.key;
+  }
+  function update() {
+    show();
+    const order = Object.keys(MODS).filter(m => shortcut.mods.includes(m));
+    change(kind.value === "key" ? [...order, shortcut.key].join("+") : kind.value);
+    save();
+  }
+  kind.onchange = update;
+  box.append(kind, ...mods, picker);
+  show();
+  return box;
+}
+
+function comboPicker(label, buttons, change) {
+  const box = el("div", { className: "pick" });
+  const count = Math.max(3, buttons.length);
+  const selects = Array.from({ length: count }, (_, i) => {
+    const select = el("select", { "aria-label": label + ", button " + (i + 1) },
+      el("option", { value: "", textContent: i < 2 ? "Button…" : "—" }));
+    for (const name in BUTTONS) select.append(el("option", { value: name, textContent: BUTTONS[name][0] }));
+    select.value = buttons[i] || "";
+    select.onchange = () => { change(selects.map(s => s.value)); save(); };
+    return select;
+  });
+  selects.forEach((select, i) => { if (i) box.append("+"); box.append(select); });
+  return box;
+}
+
+function drawCurve() {
+  const { deadzone, curve } = config.pointer, zone = +deadzone;
+  let d = "M0 110";
+  for (let i = 0; i <= 60; i++) {
+    const tilt = i / 60, live = Math.max(0, (tilt - zone) / (1 - zone));
+    d += `L${(tilt * 150).toFixed(1)} ${(110 - 110 * live ** +curve).toFixed(1)}`;
+  }
+  $("curve").setAttribute("d", d);
+}
+
+function drawCombos() {
+  const row = (name, hint, ...rest) => el("div", { className: "row" },
+    el("span", { className: "name" }, name, el("small", { textContent: hint })), ...rest);
+  const split = value => value === "none" ? [] : value.split("+").map(b => b.trim()).filter(Boolean);
+  const fixed = (name, title, hint) => row(title, hint, comboPicker(title, split(config.combos[name]),
+    chosen => { config.combos[name] = chosen.filter(Boolean).join("+") || "none"; }));
+  $("combos").replaceChildren(
+    fixed("toggle", "Pause / resume", "Use this when you start a game"),
+    fixed("keyboard", "On-screen keyboard", "Show or hide it"),
+    ...combos.map((combo, i) => {
+      const remove = el("button", { textContent: "Remove", "aria-label": "Remove combo " + (i + 1) });
+      remove.onclick = () => { combos.splice(i, 1); drawCombos(); save(); };
+      return el("div", { className: "row" },
+        comboPicker("Combo " + (i + 1), combo.buttons, chosen => { combo.buttons = chosen; }),
+        "does", actionEditor("combo " + (i + 1), combo.action, action => { combo.action = action; }), remove);
+    }));
+}
+
+function draw(data) {
+  config = data.config;
+  keys = data.keys;
+  combos = [];
+  for (const [name, action] of Object.entries(config.buttons)) {
+    if (name.includes("+")) combos.push({ buttons: name.split("+").map(b => b.trim()), action });
+  }
+  $("sliders").replaceChildren(...SLIDERS.map(([name, title, hint, min, max, step, format]) => {
+    const value = +config.pointer[name];
+    // Widen the range rather than misreport a hand-written value.
+    const input = el("input", { type: "range", min: Math.min(min, value), max: Math.max(max, value),
+                                step: "any", "aria-label": title });
+    input.value = value;
+    const text = el("output", { textContent: format(value) });
+    input.oninput = () => {
+      const rounded = +Math.max(min, Math.round(input.value / step) * step).toFixed(2);
+      config.pointer[name] = String(rounded);
+      text.textContent = format(rounded);
+      drawCurve();
+    };
+    input.onkeydown = event => {
+      const way = { ArrowRight: 1, ArrowUp: 1, ArrowLeft: -1, ArrowDown: -1 }[event.key];
+      if (!way) return;
+      event.preventDefault();
+      input.value = +config.pointer[name] + way * step;
+      input.oninput();
+      save();
+    };
+    input.onchange = save;
+    return el("div", { className: "row" },
+      el("span", { className: "name" }, title, el("small", { textContent: hint })), input, text);
+  }));
+  drawCurve();
+
+  $("buttons").replaceChildren(...Object.entries(BUTTONS).map(([name, [glyph, title, color]]) =>
+    el("div", { className: "row" },
+      el("span", { className: "name" },
+        el("span", { className: "glyph", textContent: glyph, "aria-hidden": "true",
+                     style: color ? "--glyph:" + color : "" }), title),
+      actionEditor(title, config.buttons[name], action => { config.buttons[name] = action; }))));
+  drawCombos();
+
+  const command = el("input", { type: "text", id: "command", value: config.keyboard.command,
+                                placeholder: "Detect automatically", "aria-label": "On-screen keyboard command" });
+  command.onchange = () => { config.keyboard.command = command.value; save(); };
+  $("general").replaceChildren(...SWITCHES.map(([section, name, title, hint]) => {
+    const box = el("input", { type: "checkbox",
+      checked: ["yes", "true", "on", "1"].includes(config[section][name].toLowerCase()) });
+    box.onchange = () => { config[section][name] = box.checked ? "yes" : "no"; save(); };
+    return el("label", { className: "row" },
+      el("span", { className: "name" }, title, el("small", { textContent: hint })), box);
+  }), el("div", { className: "row" },
+    el("span", { className: "name" }, "On-screen keyboard command",
+      el("small", { textContent: "Only needed if yours isn’t found" })), command));
+
+  $("version").textContent = "Version " + data.version;
+  $("path").textContent = "Saved in " + data.path;
+  $("message").textContent = data.problem
+    ? "Your config file has a mistake, so defaults are shown: " + data.problem
+      + ". Saving a change starts a fresh file and keeps the old one as config.ini.bak." : "";
+  showStatus(data.status);
+  $("main").hidden = false;
+}
+
+/* --- status, updates, startup --- */
+
+function showStatus(status) {
+  state = status;
+  $("status").dataset.state = status;
+  $("status").textContent = { active: "Active", paused: "Paused", stopped: "Not running" }[status];
+  $("power").textContent = { active: "Pause", paused: "Resume", stopped: "Start" }[status];
+  $("power").hidden = false;
+}
+
+$("power").onclick = async () => {
+  const command = { active: "pause", paused: "resume", stopped: "start" }[state];
+  $("power").disabled = true;
+  try {
+    showStatus((await api("control", { command })).status);
+    $("message").textContent = command === "start" && state === "stopped"
+      ? "padmouse couldn’t start. Run “padmouse” in a terminal to see why." : "";
+  } catch (error) { if (!dead) $("message").textContent = error.message; }
+  $("power").disabled = false;
+};
+
+$("add").onclick = () => {
+  combos.push({ buttons: ["view", "", ""], action: "enter" });
+  drawCombos();
+  $("combos").lastElementChild.querySelectorAll("select")[1].focus();
+};
+
+$("reset").onclick = async () => {
+  if (!confirm("Reset all settings to their defaults? Your current file is kept as config.ini.bak.")) return;
+  try { draw(await api("reset")); $("saved").textContent = "Reset"; }
+  catch (error) { if (!dead) $("message").textContent = error.message; }
+};
+
+async function check() {
+  $("check").disabled = true;
+  $("update").textContent = "Checking GitHub…";
+  try {
+    const { update } = await api("check");
+    $("update").textContent = update ? "Version " + update.version + " is available" : "You have the latest version";
+    $("install").hidden = !update;
+    $("notes").hidden = !(update && update.notes);
+    $("notes").textContent = update ? update.notes : "";
+  } catch (error) { $("update").textContent = error.message; }
+  $("check").disabled = false;
+}
+$("check").onclick = check;
+
+$("install").onclick = async () => {
+  $("install").disabled = $("check").disabled = true;
+  $("update").textContent = "Installing…";
+  try {
+    const { update } = await api("update");
+    if (update) expire("Updated to version " + update.version + ". Settings reopened in a new tab; you can close this one.");
+    else check();
+  } catch (error) { $("update").textContent = error.message; }
+  $("install").disabled = $("check").disabled = false;
+};
+
+(async () => {
+  const token = location.hash.slice(1);
+  if (token) {
+    history.replaceState(null, "", "/");
+    key = (await api("claim", { token })).key;
+    sessionStorage.setItem("key", key);
+  }
+  draw(await api("load"));
+  check();
+  setInterval(async () => { if (!dead) try { showStatus((await api("status")).status); } catch {} }, 3000);
+})().catch(error => { if (!dead) $("message").textContent = error.message; });
+</script>
+</body>
+</html>

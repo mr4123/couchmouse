@@ -6,7 +6,9 @@ you start a game.
 
 - Works on Wayland and X11 and on any desktop, because it creates a virtual
   mouse and keyboard in the kernel instead of talking to the display server.
-- One Python file with no dependencies beyond Python 3.8+.
+- A settings window for sensitivity, button mappings and your own combos.
+- Updates itself from this repo's releases.
+- No dependencies beyond Python 3.8+.
 
 ## Install
 
@@ -16,9 +18,12 @@ cd padmouse
 ./install.sh
 ```
 
-This installs to `~/.local/bin`, adds an app menu entry, and starts padmouse at
-login. It uses `sudo` once, for a udev rule that lets you create virtual input
+This installs to your home folder, adds an app menu entry, and starts padmouse
+at login. It uses `sudo` once, for a udev rule that lets you create virtual input
 devices. To remove everything, run `./install.sh --uninstall`.
+
+Upgrading from 1.0.0, which has no updater: run `git pull` and `./install.sh`
+again. Your config is kept.
 
 ## Controls
 
@@ -77,15 +82,23 @@ For anything else, set `command` under `[keyboard]` in the config.
 
 ## Configuration
 
-Edit `~/.config/padmouse/config.ini`, created on first run, then restart
-padmouse:
+Open **padmouse** from your app menu, or run `padmouse settings`. The settings
+open in your web browser and changes apply right away. You can:
 
-```sh
-padmouse stop; setsid -f padmouse
-```
+- adjust pointer speed, acceleration, deadzone, scrolling and trigger pull
+- choose what every button does: a click, a key, or a shortcut like Ctrl+C
+- add combos, such as View + A for Alt+Tab
+- change the pause and on-screen keyboard combos
+- start, pause and resume padmouse
 
-You can change the speed, deadzone, both combos, and what every button does.
-The comments in the file explain each option.
+Everything is stored in `~/.config/padmouse/config.ini`. You can also edit that
+file by hand; its comments explain each option. Run `padmouse reload` afterwards.
+
+## Updates
+
+The settings window checks GitHub for a newer release each time it opens, and
+installs it with one click. In a terminal, run `padmouse update`. padmouse never
+goes online at any other time.
 
 ## Troubleshooting
 
@@ -118,6 +131,10 @@ The udev rule lets programs run by the logged-in user create virtual input
 devices, which means they can simulate typing and clicking. Steam installs the
 same rule. The rule is removed when you uninstall.
 
+The settings page is served by padmouse itself, only to your own computer and
+only while it is open. Its address works once, so other users can't reuse it.
+Updates are downloaded over HTTPS from this repo's releases.
+
 ## Tests
 
 ```sh
@@ -127,6 +144,15 @@ sudo python3 -m unittest discover tests
 Root is needed for the end-to-end tests, which drive padmouse with a fake
 controller. Stop any running copy first with `padmouse stop`. Without root, only the mapping tests
 run.
+
+## Releasing
+
+Installed copies only see published releases, not commits. Raise `__version__`
+in `padmouse`, push, then publish a release whose tag matches it:
+
+```sh
+gh release create v1.2.0 --title v1.2.0 --notes "What changed"
+```
 
 ## License
 
