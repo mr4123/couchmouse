@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""padmouse - control the Linux desktop with an Xbox controller.
+"""couchmouse - control the Linux desktop with an Xbox controller.
 
 Reads gamepads from /dev/input (evdev) and creates a virtual mouse and
 keyboard through /dev/uinput. That happens below the display server, so it
@@ -33,16 +33,16 @@ import urllib.error
 import urllib.request
 import webbrowser
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
-REPOSITORY = "mr4123/padmouse"
+REPOSITORY = "mr4123/couchmouse"
 LATEST_URL = "https://api.github.com/repos/%s/releases/latest" % REPOSITORY
 ARCHIVE_URL = "https://github.com/%s/archive/refs/tags/%%s.tar.gz" % REPOSITORY
 HERE = os.path.dirname(os.path.realpath(__file__))
 
 DEFAULT_CONFIG = """\
-# padmouse configuration. "padmouse settings" edits this file for you.
-# After editing by hand, run "padmouse reload" to apply it.
+# couchmouse configuration. "couchmouse settings" edits this file for you.
+# After editing by hand, run "couchmouse reload" to apply it.
 
 [general]
 # Hide the controller from other programs while desktop control is on, so
@@ -69,7 +69,7 @@ trigger_threshold = 0.4
 
 [combos]
 # Hold the buttons together, in any order.
-# "toggle" pauses/resumes padmouse and is the only thing active while paused.
+# "toggle" pauses/resumes couchmouse and is the only thing active while paused.
 toggle = view+menu
 keyboard = view+y
 
@@ -90,6 +90,13 @@ up = up
 down = down
 left = left
 right = right
+
+[automations]
+# Pause or resume while a program is running, then go back to how it was.
+# The name is the program's process name; * matches anything. "steam-game"
+# stands for any game started by Steam. If several match, pause wins.
+#   steam-game = pause
+#   kodi = resume
 
 [keyboard]
 # Command that toggles an on-screen keyboard. Empty = detect automatically.
@@ -171,7 +178,7 @@ EVIOCGRAB = _iow("E", 0x90, 4)
 
 
 def log(message):
-    print("padmouse: " + message, file=sys.stderr, flush=True)
+    print("couchmouse: " + message, file=sys.stderr, flush=True)
 
 
 # --- configuration ---------------------------------------------------------
@@ -232,6 +239,11 @@ class Config:
                 raise ConfigError("the combo '%s' is repeated" % name)
             else:
                 self.mappings[combo] = action
+        self.automations = {}  # process name -> "pause" or "resume"
+        for name, action in parser["automations"].items():
+            self.automations[name] = action.strip().lower()
+            if self.automations[name] not in ("pause", "resume"):
+                raise ConfigError("the automation for '%s' must be pause or resume" % name)
         used = list(self.combos.values()) + list(self.mappings)
         for combo in used:
             if used.count(combo) > 1:
@@ -261,7 +273,7 @@ class Config:
 
 def config_path():
     base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
-    return os.path.join(base, "padmouse", "config.ini")
+    return os.path.join(base, "couchmouse", "config.ini")
 
 
 def read_config(path):
@@ -288,17 +300,21 @@ def load_config(path):
 def edit_config(text, wanted):
     """Return config text with new values, keeping comments and layout.
 
-    `wanted` maps sections to their values. Combos in [buttons] that are not
-    in it are removed; anything else not in it is left alone.
+    `wanted` maps sections to their values. Combos and automations that are
+    not in it are removed; anything else not in it is left alone.
     """
+    def is_listed(section, key):
+        return section == "automations" or (section == "buttons" and "+" in key)
+
     before = Config(text).raw
     for section, values in wanted.items():
         for key, value in values.items():
-            if section not in before or (section != "buttons" and key not in before[section]):
+            known = before.get(section, {})
+            if section not in before or not (
+                    key in known or is_listed(section, key) or section == "buttons"):
                 raise ConfigError("unknown setting '%s'" % key)
             if not isinstance(value, str) or re.search(r"[\r\n]", key + value):
                 raise ConfigError("invalid value for '%s'" % key)
-    keep = wanted.get("buttons", before["buttons"])
     changed = {(section, key): value.strip() for section, values in wanted.items()
                for key, value in values.items() if before[section].get(key) != value.strip()}
 
@@ -310,7 +326,7 @@ def edit_config(text, wanted):
             section, skipping = header.group(1), False
         elif option:
             key, value = option.group(1).lower(), option.group(2)
-            skipping = section == "buttons" and "+" in key and key not in keep
+            skipping = is_listed(section, key) and key not in wanted.get(section, before[section])
             if skipping:
                 continue
             if (section, key) in changed:
@@ -357,7 +373,7 @@ class VirtualDevice:
                     fcntl.ioctl(self.fd, UI_SET_RELBIT, rel)
             # struct uinput_setup: bus (virtual), vendor, product, version, name
             fcntl.ioctl(self.fd, UI_DEV_SETUP, struct.pack(
-                "@4H80sI", 0x06, 0x7061, 0x646D, 1, name.encode(), 0))
+                "@4H80sI", 0x06, 0x636F, 0x7563, 1, name.encode(), 0))
             fcntl.ioctl(self.fd, UI_DEV_CREATE)
         except OSError:
             os.close(self.fd)
@@ -377,12 +393,12 @@ class Output:
 
     def __init__(self):
         self.mouse = VirtualDevice(
-            "padmouse mouse", range(0x110, 0x115),
+            "couchmouse mouse", range(0x110, 0x115),
             (REL_X, REL_Y, REL_WHEEL, REL_HWHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES))
         try:
             # The full low range is what makes udev classify it as a keyboard.
             self.keyboard = VirtualDevice(
-                "padmouse keyboard", sorted(set(range(1, 128)) | set(KEYS.values())))
+                "couchmouse keyboard", sorted(set(range(1, 128)) | set(KEYS.values())))
         except OSError:
             self.mouse.close()
             raise
@@ -691,6 +707,61 @@ class Mapper:
                         (REL_HWHEEL, notches[0]), (REL_WHEEL, notches[1]))
 
 
+# --- automations -----------------------------------------------------------
+
+STEAM_GAME = "steam-game"
+
+
+def list_processes():
+    """Yield (pid, names, label) for every program that can be looked at.
+
+    Several names can identify a program: the kernel's (cut to 15 characters),
+    the executable's, and argv[0], which is the .exe for Windows games.
+    """
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open("/proc/%s/comm" % pid, encoding="utf-8", errors="replace") as file:
+                comm = file.read().rstrip("\n")
+            with open("/proc/%s/cmdline" % pid, encoding="utf-8", errors="replace") as file:
+                argv = file.read().split("\0")
+        except OSError:
+            continue  # it just exited
+        if not argv[0]:
+            continue  # kernel thread
+        called = re.split(r"[\\/]", argv[0])[-1]
+        names = {comm.lower(), called.lower()}
+        try:
+            path = os.readlink("/proc/%s/exe" % pid)
+            names.add(os.path.basename(path.replace(" (deleted)", "")).lower())
+        except OSError:
+            pass  # another user's program
+        # Steam starts every game, native or Proton, through this wrapper.
+        if argv[1:2] == ["SteamLaunch"]:
+            names.add(STEAM_GAME)
+        is_cut = len(comm.encode()) >= 15 and called.startswith(comm)
+        yield int(pid), names, called if is_cut or called.lower().endswith(".exe") else comm
+
+
+def find_automation(automations, processes):
+    """Return the (name, action) that applies now, or None. Pause wins."""
+    patterns = []
+    for name, action in sorted(automations.items(), key=lambda item: item[1]):
+        pattern = re.escape(name.lower()).replace(r"\*", ".*").replace(r"\?", ".")
+        patterns.append((name, action, re.compile(pattern)))
+    found = {}
+    for _, names, _ in processes:
+        for name, action, pattern in patterns:
+            cut = name.lower().encode()[:15].decode(errors="ignore") if len(name) > 15 else None
+            if cut in names or any(pattern.fullmatch(n) for n in names):
+                found.setdefault(action, name)
+        if "pause" in found:
+            break
+    for action in ("pause", "resume"):
+        if action in found:
+            return found[action], action
+    return None
+
+
 # --- desktop integration ---------------------------------------------------
 
 
@@ -711,7 +782,7 @@ def spawn(command, shell=False):
 
 
 def notify(title, body=""):
-    run("notify-send", "--app-name=padmouse", "--icon=input-gaming",
+    run("notify-send", "--app-name=couchmouse", "--icon=input-gaming",
         "--expire-time=2500", title, body)
 
 
@@ -834,7 +905,7 @@ class Instance:
     def __init__(self):
         folder = os.environ.get("XDG_RUNTIME_DIR") or os.path.expanduser("~/.cache")
         os.makedirs(folder, exist_ok=True)
-        self.fd = os.open(os.path.join(folder, "padmouse.lock"),
+        self.fd = os.open(os.path.join(folder, "couchmouse.lock"),
                           os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
 
     def acquire(self):
@@ -884,6 +955,8 @@ class Daemon:
         self.pads = {}
         self.ignored = {}
         self.requests = []
+        self.before = None  # paused or not, before an automation took over
+        self.reason = ""
         self.output = Output()
         self.mapper = Mapper(config, self.output, self.toggled, self.keyboard)
         instance.write("active")
@@ -900,7 +973,7 @@ class Daemon:
             for pad in self.pads.values():
                 pad.rumble(state)
         if self.config.notifications:
-            self.background(notify, "Controller mouse " + state)
+            self.background(notify, "Controller mouse " + state, self.reason)
 
     def keyboard(self):
         self.background(toggle_keyboard, self.config)
@@ -958,12 +1031,42 @@ class Daemon:
             config = load_config(self.path)
         except (ConfigError, OSError, UnicodeDecodeError) as error:
             log("config error, keeping the old settings: %s" % error)
-            self.background(notify, "padmouse config error", str(error))
+            self.background(notify, "couchmouse config error", str(error))
             return
         self.config = self.mapper.config = config
         for pad in self.pads.values():
             pad.threshold = config.trigger_threshold
         log("settings applied")
+
+    def watch_processes(self, wake):
+        """Queue a request whenever the automation that applies changes."""
+        current, misses = None, 0
+        while True:
+            rules = self.config.automations
+            found = find_automation(rules, list_processes()) if rules else None
+            action = found and found[1]
+            # Launchers often restart a game, so wait before calling it closed.
+            misses = misses + 1 if current and not action else 0
+            if action != current and misses != 1:
+                current = action
+                self.requests.append(("automate", found))
+                os.write(wake, b"a")
+            time.sleep(self.SCAN)
+
+    def automate(self, found):
+        """Apply an automation, or with None go back to the state before it."""
+        if found:
+            name, action = found
+            if self.before is None:
+                self.before = self.mapper.paused
+            label = "A Steam game" if name == STEAM_GAME else name
+            self.reason = label + " is running"
+            self.mapper.set_paused(action == "pause")
+        elif self.before is not None:
+            self.reason = "The program was closed"
+            self.mapper.set_paused(self.before)
+            self.before = None
+        self.reason = ""
 
     def handle_requests(self):
         """Apply queued signals. Returns False when asked to stop."""
@@ -974,6 +1077,9 @@ class Daemon:
             if request == "reload":
                 self.reload()
                 continue
+            if isinstance(request, tuple):
+                self.automate(request[1])
+                continue
             self.mapper.set_paused(
                 not self.mapper.paused if request == "toggle" else request == "pause")
         return True
@@ -983,6 +1089,7 @@ class Daemon:
         signal.set_wakeup_fd(wake_write, warn_on_full_buffer=False)
         for request, number in list(SIGNALS.items()) + [("stop", signal.SIGINT)]:
             signal.signal(number, lambda *_, r=request: self.requests.append(r))
+        self.background(self.watch_processes, wake_write)
         log("running. Press %s to pause or resume." %
             "+".join(sorted(self.config.combos.get("toggle", ["(no combo set)"]), reverse=True)))
 
@@ -1039,11 +1146,11 @@ class UpdateError(Exception):
 
 def data_folder():
     base = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
-    return os.path.realpath(os.path.join(base, "padmouse"))
+    return os.path.realpath(os.path.join(base, "couchmouse"))
 
 
 def download(url, limit=20_000_000):
-    request = urllib.request.Request(url, headers={"User-Agent": "padmouse"})
+    request = urllib.request.Request(url, headers={"User-Agent": "couchmouse"})
     try:
         with urllib.request.urlopen(request, timeout=15) as response:
             data = response.read(limit + 1)
@@ -1070,7 +1177,7 @@ def check_update():
         release = json.loads(download(LATEST_URL).decode())
         tag, notes = release["tag_name"], release.get("body") or ""
     except (ValueError, KeyError, TypeError):
-        raise UpdateError("GitHub sent an answer padmouse doesn't understand.")
+        raise UpdateError("GitHub sent an answer couchmouse doesn't understand.")
     if not re.fullmatch(r"v?\d+(\.\d+)*", tag):
         raise UpdateError("The latest release has an unexpected version: %s" % tag)
     if version_tuple(tag) <= version_tuple(__version__):
@@ -1079,12 +1186,12 @@ def check_update():
 
 
 def install_update(update, interactive=False):
-    """Download a release and run its installer, which restarts padmouse."""
+    """Download a release and run its installer, which restarts couchmouse."""
     if HERE != data_folder():
         raise UpdateError("This copy runs from %s, not from an installation. "
                           "Update it with git pull, or run install.sh." % HERE)
     archive = download(ARCHIVE_URL % update["tag"])
-    with tempfile.TemporaryDirectory(prefix="padmouse-") as folder:
+    with tempfile.TemporaryDirectory(prefix="couchmouse-") as folder:
         try:
             with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
                 for member in tar:
@@ -1098,15 +1205,15 @@ def install_update(update, interactive=False):
                     os.makedirs(os.path.dirname(target), exist_ok=True)
                     with open(target, "wb") as file:
                         file.write(tar.extractfile(member).read())
-            with open(os.path.join(folder, "padmouse"), encoding="utf-8") as file:
+            with open(os.path.join(folder, "couchmouse"), encoding="utf-8") as file:
                 source = file.read()
-            compile(source, "padmouse", "exec")
+            compile(source, "couchmouse", "exec")
         except (tarfile.TarError, OSError, EOFError, SyntaxError, ValueError) as error:
             raise UpdateError("The download is damaged; nothing was changed. (%s)" % error)
         if '__version__ = "%s"' % update["version"] not in source:
             raise UpdateError("The release doesn't contain version %s; nothing was changed."
                               % update["version"])
-        # Not a pipe: the restarted padmouse inherits it and would keep it open.
+        # Not a pipe: the restarted couchmouse inherits it and would keep it open.
         with tempfile.TemporaryFile() as output:
             result = subprocess.run(
                 ["sh", os.path.join(folder, "install.sh")],
@@ -1123,7 +1230,7 @@ def update_command():
     try:
         update = check_update()
         if not update:
-            print("padmouse %s is the latest version" % __version__)
+            print("couchmouse %s is the latest version" % __version__)
             return 0
         print("Updating %s -> %s" % (__version__, update["version"]), flush=True)
         install_update(update, interactive=True)
@@ -1170,14 +1277,15 @@ class SettingsServer(http.server.ThreadingHTTPServer):
 
     def command(self, *args):
         custom = [] if self.path == config_path() else ["--config", os.path.abspath(self.path)]
-        return [sys.executable, os.path.join(HERE, "padmouse")] + list(args) + custom
+        return [sys.executable, os.path.join(HERE, "couchmouse")] + list(args) + custom
 
     # Each api_ method answers one request from the page.
 
     def api_claim(self, data):
-        token, self.token = self.token, None
-        if not token or not hmac.compare_digest(str(data.get("token")).encode(), token.encode()):
+        given = str(data.get("token")).encode()
+        if not self.token or not hmac.compare_digest(given, self.token.encode()):
             raise PermissionError
+        self.token = None
         return {"key": self.key}
 
     def api_load(self, _):
@@ -1196,6 +1304,16 @@ class SettingsServer(http.server.ThreadingHTTPServer):
     def api_status(self, _):
         running = find_running()
         return {"status": running[1] if running else "stopped"}
+
+    def api_processes(self, _):
+        names = set()
+        for pid, _, label in list_processes():
+            try:
+                if pid != os.getpid() and os.stat("/proc/%d" % pid).st_uid == os.getuid():
+                    names.add(label)
+            except OSError:
+                pass
+        return {"processes": sorted(names, key=str.lower)}
 
     def api_save(self, data):
         try:
@@ -1222,7 +1340,7 @@ class SettingsServer(http.server.ThreadingHTTPServer):
         command = data["command"]
         if command == "start":
             if not find_running():
-                spawn(self.command())
+                spawn(self.command("run"))
         elif command in ("pause", "resume"):
             send(command)
         time.sleep(0.6 if command == "start" else 0.15)
@@ -1285,7 +1403,7 @@ class SettingsHandler(http.server.BaseHTTPRequestHandler):
                 raise PermissionError
             server.last_seen = time.monotonic()
             data = json.loads(body or b"{}")
-            if name in ("check", "status"):
+            if name in ("check", "status", "processes"):
                 self.reply_json(200, method(data))  # may be slow; needs no lock
             else:
                 with server.lock:
@@ -1305,8 +1423,11 @@ class SettingsHandler(http.server.BaseHTTPRequestHandler):
             self.reply_json(400, {"error": str(error)})
 
 
-def settings_command(path):
+def settings_command(path, start_control=False):
     server = SettingsServer(path)
+    if start_control and not find_running():
+        spawn(server.command("run"))
+        time.sleep(0.5)  # so the page shows it running
     print("Settings are open in your browser. If not, go to:\n" + server.url, flush=True)
     if shutil.which("xdg-open"):
         spawn(["xdg-open", server.url])
@@ -1328,18 +1449,18 @@ def start(args):
         config = load_config(args.config)
     except (ConfigError, OSError, UnicodeDecodeError) as error:
         log("config error: %s" % error)
-        notify("padmouse config error", str(error))
+        notify("couchmouse config error", str(error))
         return 1
     instance = Instance()
     if not instance.acquire():
-        log("already running")
+        log("already running; to change settings, run: couchmouse settings")
         return 1
     try:
         daemon = Daemon(config, instance, args.config)
     except OSError as error:
         log("cannot use /dev/uinput: %s" % error.strerror)
         log("run install.sh to set up access, or see Troubleshooting in the README")
-        notify("padmouse can't start", "No access to /dev/uinput. Run install.sh.")
+        notify("couchmouse can't start", "No access to /dev/uinput. Run install.sh.")
         return 1
     daemon.run()
     return 0
@@ -1347,11 +1468,12 @@ def start(args):
 
 def main():
     parser = argparse.ArgumentParser(
-        prog="padmouse", description="Control the Linux desktop with an Xbox controller.")
-    parser.add_argument("command", nargs="?", default="run",
-                        choices=["run", "settings", "update", "keyboard", "status"]
+        prog="couchmouse", description="Control the Linux desktop with an Xbox controller.")
+    parser.add_argument("command", nargs="?", default="open",
+                        choices=["open", "run", "settings", "update", "keyboard", "status"]
                         + list(SIGNALS),
-                        help="run (default) starts padmouse; settings opens the settings "
+                        help="open (default) starts couchmouse and opens its settings; "
+                             "run starts it without a window; settings only opens the "
                              "window; update installs the latest release; keyboard toggles "
                              "the on-screen keyboard; the rest control the running copy")
     parser.add_argument("--config", metavar="FILE", default=config_path(),
@@ -1359,11 +1481,11 @@ def main():
     parser.add_argument("--version", action="version", version=__version__)
     args = parser.parse_args()
     if not sys.platform.startswith("linux"):
-        sys.exit("padmouse only runs on Linux")
+        sys.exit("couchmouse only runs on Linux")
     if args.command == "run":
         return start(args)
-    if args.command == "settings":
-        return settings_command(args.config)
+    if args.command in ("open", "settings"):
+        return settings_command(args.config, start_control=args.command == "open")
     if args.command == "update":
         return update_command()
     if args.command == "keyboard":

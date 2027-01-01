@@ -1,4 +1,4 @@
-# padmouse
+# couchmouse
 
 Control your Linux desktop with an Xbox controller. Move the pointer with the
 stick, click with the triggers, and turn it all off with one button combo when
@@ -7,23 +7,28 @@ you start a game.
 - Works on Wayland and X11 and on any desktop, because it creates a virtual
   mouse and keyboard in the kernel instead of talking to the display server.
 - A settings window for sensitivity, button mappings and your own combos.
+- Automations that pause it while a game or any other program is running.
 - Updates itself from this repo's releases.
 - No dependencies beyond Python 3.8+.
 
 ## Install
 
 ```sh
-git clone https://github.com/mr4123/padmouse.git
-cd padmouse
+git clone https://github.com/mr4123/couchmouse.git
+cd couchmouse
 ./install.sh
 ```
 
-This installs to your home folder, adds an app menu entry, and starts padmouse
+This installs to your home folder, adds an app menu entry, and starts couchmouse
 at login. It uses `sudo` once, for a udev rule that lets you create virtual input
 devices. To remove everything, run `./install.sh --uninstall`.
 
-Upgrading from 1.0.0, which has no updater: run `git pull` and `./install.sh`
-again. Your config is kept.
+Open **couchmouse** from your app menu, or run `couchmouse`, to start it and see
+its settings. At login it starts in the background, without opening a window.
+
+**Coming from padmouse?** That was this project's name before 1.2.0. Run
+`git pull` and `./install.sh` in your old folder. It replaces padmouse and keeps
+your config. padmouse 1.1.0 can't make this jump with its own updater.
 
 ## Controls
 
@@ -46,24 +51,31 @@ Xbox 360 controller).
 ## Pausing for games
 
 Press **View + Menu** together. The controller gives a long buzz when paused and
-a short one when resumed. While paused, padmouse sends nothing and only watches
+a short one when resumed. While paused, couchmouse sends nothing and only watches
 for the combo.
 
-While desktop control is **on**, padmouse hides the controller from other
+While desktop control is **on**, couchmouse hides the controller from other
 programs so they don't react to it as well. That means a game won't see the
 controller until you pause. Set `grab = no` in the config to turn this off.
 
 You can also pause from a terminal, a script or a keyboard shortcut:
 
 ```sh
-padmouse pause     # also: resume, toggle, status, stop, keyboard
+couchmouse pause     # also: resume, toggle, status, stop, keyboard
 ```
 
-To do it automatically for a Steam game, set its launch options to:
+## Automations
 
-```
-~/.local/bin/padmouse pause; %command%; ~/.local/bin/padmouse resume
-```
+couchmouse can pause by itself while a program is running. In the settings, go to
+**Automations**, add one, and choose *Any Steam game* or a program from the list
+of what's running now. When the program closes, control goes back to how it was.
+
+An automation can also do the opposite and turn control on, for example while a
+media player is open. If several apply at once, pausing wins. You can always
+override an automation with View + Menu.
+
+Programs are checked every two seconds. *Any Steam game* covers native and Proton
+games started by Steam. For others, use the process name; `*` matches anything.
 
 ## On-screen keyboard
 
@@ -82,37 +94,38 @@ For anything else, set `command` under `[keyboard]` in the config.
 
 ## Configuration
 
-Open **padmouse** from your app menu, or run `padmouse settings`. The settings
-open in your web browser and changes apply right away. You can:
+Open **couchmouse** from your app menu, or run `couchmouse`. The settings open in
+your web browser and changes apply right away. You can:
 
 - adjust pointer speed, acceleration, deadzone, scrolling and trigger pull
 - choose what every button does: a click, a key, or a shortcut like Ctrl+C
 - add combos, such as View + A for Alt+Tab
 - change the pause and on-screen keyboard combos
-- start, pause and resume padmouse
+- set up automations
+- start, pause and resume couchmouse
 
-Everything is stored in `~/.config/padmouse/config.ini`. You can also edit that
-file by hand; its comments explain each option. Run `padmouse reload` afterwards.
+Everything is stored in `~/.config/couchmouse/config.ini`. You can also edit that
+file by hand; its comments explain each option. Run `couchmouse reload` afterwards.
 
 ## Updates
 
 The settings window checks GitHub for a newer release each time it opens, and
-installs it with one click. In a terminal, run `padmouse update`. padmouse never
+installs it with one click. In a terminal, run `couchmouse update`. couchmouse never
 goes online at any other time.
 
 ## Troubleshooting
 
 **No access to /dev/uinput.** Reboot after installing. If that doesn't help,
 your distro may not use logind or elogind, which grants the access. Put yourself
-in the `input` group, change the rule in `/etc/udev/rules.d/60-padmouse.rules`
+in the `input` group, change the rule in `/etc/udev/rules.d/60-couchmouse.rules`
 to the line below, and reboot:
 
 ```
 KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput"
 ```
 
-**Controller not detected.** Run `padmouse` in a terminal; it logs each
-controller it finds. The kernel has drivers for most Xbox controllers over USB
+**Controller not detected.** Run `couchmouse stop`, then `couchmouse run` in a
+terminal; it logs each controller it finds. The kernel has drivers for most Xbox controllers over USB
 and Bluetooth. The Xbox Wireless Adapter dongle needs
 [xone](https://github.com/dlundqvist/xone).
 
@@ -123,7 +136,7 @@ Steam.
 **The pointer drifts.** Raise `deadzone` in the config.
 
 **NixOS.** Skip `install.sh`. Set `hardware.uinput.enable = true`, add yourself
-to the `uinput` group, and run `padmouse` from your session's autostart.
+to the `uinput` group, and run `couchmouse run` from your session's autostart.
 
 ## Security
 
@@ -131,7 +144,7 @@ The udev rule lets programs run by the logged-in user create virtual input
 devices, which means they can simulate typing and clicking. Steam installs the
 same rule. The rule is removed when you uninstall.
 
-The settings page is served by padmouse itself, only to your own computer and
+The settings page is served by couchmouse itself, only to your own computer and
 only while it is open. Its address works once, so other users can't reuse it.
 Updates are downloaded over HTTPS from this repo's releases.
 
@@ -141,17 +154,17 @@ Updates are downloaded over HTTPS from this repo's releases.
 sudo python3 -m unittest discover tests
 ```
 
-Root is needed for the end-to-end tests, which drive padmouse with a fake
-controller. Stop any running copy first with `padmouse stop`. Without root, only the mapping tests
+Root is needed for the end-to-end tests, which drive couchmouse with a fake
+controller. Stop any running copy first with `couchmouse stop`. Without root, only the mapping tests
 run.
 
 ## Releasing
 
 Installed copies only see published releases, not commits. Raise `__version__`
-in `padmouse`, push, then publish a release whose tag matches it:
+in `couchmouse`, push, then publish a release whose tag matches it:
 
 ```sh
-gh release create v1.2.0 --title v1.2.0 --notes "What changed"
+gh release create v1.3.0 --title v1.3.0 --notes "What changed"
 ```
 
 ## License

@@ -1,21 +1,25 @@
 #!/bin/sh
-# Installs padmouse for the current user, or upgrades an existing install.
+# Installs couchmouse for the current user, or upgrades an existing install.
 # Usage: ./install.sh [--uninstall]
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
 data="${XDG_DATA_HOME:-$HOME/.local/share}"
-bin="$HOME/.local/bin/padmouse"
-desktop="$data/applications/padmouse.desktop"
-autostart="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/padmouse.desktop"
-rules=/etc/udev/rules.d/60-padmouse.rules
-module=/etc/modules-load.d/padmouse.conf
+bin="$HOME/.local/bin/couchmouse"
+desktop="$data/applications/couchmouse.desktop"
+autostart="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/couchmouse.desktop"
+rules=/etc/udev/rules.d/60-couchmouse.rules
+module=/etc/modules-load.d/couchmouse.conf
+# Before version 1.2 the project was called padmouse.
+old=padmouse
+old_rules=/etc/udev/rules.d/60-$old.rules
+old_module=/etc/modules-load.d/$old.conf
 
 # Stops a running copy and waits for it, so a new one can start.
 stop_running() {
-    [ -x "$bin" ] && "$bin" stop 2>/dev/null || return 1
+    [ -x "$1" ] && "$1" stop 2>/dev/null || return 1
     for _ in 1 2 3 4 5 6 7 8 9 10; do
-        "$bin" status >/dev/null 2>&1 || return 0
+        "$1" status >/dev/null 2>&1 || return 0
         sleep 0.3
     done
 }
@@ -26,13 +30,13 @@ if [ "$(id -u)" -eq 0 ]; then
 fi
 
 if [ "${1:-}" = "--uninstall" ]; then
-    stop_running || true
-    rm -f "$bin" "$desktop" "$autostart" "$data/padmouse/padmouse" "$data/padmouse/settings.html"
-    rmdir "$data/padmouse" 2>/dev/null || true
+    stop_running "$bin" || true
+    rm -f "$bin" "$desktop" "$autostart" "$data/couchmouse/couchmouse" "$data/couchmouse/settings.html"
+    rmdir "$data/couchmouse" 2>/dev/null || true
     echo "Removing the udev rule (needs sudo)..."
     sudo rm -f "$rules" "$module"
     sudo udevadm control --reload 2>/dev/null || true
-    echo "Uninstalled. Your config is still in ${XDG_CONFIG_HOME:-$HOME/.config}/padmouse"
+    echo "Uninstalled. Your config is still in ${XDG_CONFIG_HOME:-$HOME/.config}/couchmouse"
     exit 0
 elif [ $# -gt 0 ]; then
     echo "Usage: $0 [--uninstall]" >&2
@@ -40,21 +44,22 @@ elif [ $# -gt 0 ]; then
 fi
 
 if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' 2>/dev/null; then
-    echo "padmouse needs Python 3.8 or newer." >&2
+    echo "couchmouse needs Python 3.8 or newer." >&2
     exit 1
 fi
 
 # System files come first: if this fails, the old version is left untouched.
 # Updates from the settings window can't ask for a password, and rarely need to.
-if ! cmp -s "$here/60-padmouse.rules" "$rules" || [ ! -e "$module" ] ||
+if ! cmp -s "$here/60-couchmouse.rules" "$rules" || [ ! -e "$module" ] || [ -e "$old_rules" ] ||
     { [ ! -w /dev/uinput ] && [ -t 0 ]; }; then
     if [ ! -t 0 ] && ! sudo -n true 2>/dev/null; then
-        echo "This version needs your password. Run 'padmouse update' in a terminal." >&2
+        echo "This version needs your password. Run 'couchmouse update' in a terminal." >&2
         exit 1
     fi
     echo "Allowing access to /dev/uinput (needs sudo)..."
     sudo mkdir -p "$(dirname "$rules")" "$(dirname "$module")"
-    sudo install -m 644 "$here/60-padmouse.rules" "$rules"
+    sudo install -m 644 "$here/60-couchmouse.rules" "$rules"
+    sudo rm -f "$old_rules" "$old_module"
     echo uinput | sudo tee "$module" >/dev/null
     sudo modprobe uinput 2>/dev/null || true
     sudo udevadm control --reload 2>/dev/null || true
@@ -63,19 +68,33 @@ if ! cmp -s "$here/60-padmouse.rules" "$rules" || [ ! -e "$module" ] ||
 fi
 
 restart=no
-if stop_running; then restart=yes; fi
+if stop_running "$bin"; then restart=yes; fi
+
+# Replace an install under the old name, keeping its config.
+old_bin="$HOME/.local/bin/$old"
+config="${XDG_CONFIG_HOME:-$HOME/.config}"
+if stop_running "$old_bin"; then restart=yes; fi
+rm -f "$old_bin" "$data/applications/$old.desktop" "$config/autostart/$old.desktop" \
+    "$data/$old/$old" "$data/$old/settings.html"
+rmdir "$data/$old" 2>/dev/null || true
+if [ -d "$config/$old" ] && [ ! -e "$config/couchmouse" ]; then
+    mv "$config/$old" "$config/couchmouse"
+    if [ -f "$config/couchmouse/config.ini" ]; then
+        sed -i "/^#/s/$old/couchmouse/g" "$config/couchmouse/config.ini"
+    fi
+fi
 
 # A symlink keeps the program next to its settings page.
-mkdir -p "$data/padmouse" "$(dirname "$bin")" "$(dirname "$desktop")" "$(dirname "$autostart")"
-install -m 644 "$here/settings.html" "$data/padmouse/settings.html"
-install -m 755 "$here/padmouse" "$data/padmouse/padmouse"
-ln -sf "$data/padmouse/padmouse" "$bin"
+mkdir -p "$data/couchmouse" "$(dirname "$bin")" "$(dirname "$desktop")" "$(dirname "$autostart")"
+install -m 644 "$here/settings.html" "$data/couchmouse/settings.html"
+install -m 755 "$here/couchmouse" "$data/couchmouse/couchmouse"
+ln -sf "$data/couchmouse/couchmouse" "$bin"
 
 entry() {
     cat <<END
 [Desktop Entry]
 Type=Application
-Name=padmouse
+Name=couchmouse
 Comment=Control the desktop with an Xbox controller
 Exec="$bin"$1
 Icon=input-gaming
@@ -83,17 +102,17 @@ Terminal=false
 Categories=Utility;
 END
 }
-entry " settings" > "$desktop"
-entry "" > "$autostart"
+entry "" > "$desktop"
+entry " run" > "$autostart"
 
 if [ "$restart" = yes ]; then
-    nohup "$bin" >/dev/null 2>&1 &
+    nohup "$bin" run >/dev/null 2>&1 &
 fi
 
 echo
 if [ -w /dev/uinput ]; then
-    echo "Installed. padmouse starts at every login. To start it now or change its"
-    echo "settings, open padmouse from your app menu or run: $bin settings"
+    echo "Installed. couchmouse starts at every login. To start it now or change its"
+    echo "settings, open couchmouse from your app menu or run: $bin"
 else
-    echo "Installed. Reboot to finish; padmouse then starts at login."
+    echo "Installed. Reboot to finish; couchmouse then starts at login."
 fi

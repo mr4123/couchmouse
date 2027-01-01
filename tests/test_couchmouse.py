@@ -25,13 +25,19 @@ import urllib.request
 from unittest import mock
 
 sys.dont_write_bytecode = True
-PROGRAM = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "padmouse")
-loader = importlib.machinery.SourceFileLoader("padmouse", PROGRAM)
-spec = importlib.util.spec_from_loader("padmouse", loader)
-pm = importlib.util.module_from_spec(spec)
-loader.exec_module(pm)
+PROGRAM = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "couchmouse")
+loader = importlib.machinery.SourceFileLoader("couchmouse", PROGRAM)
+spec = importlib.util.spec_from_loader("couchmouse", loader)
+cm = importlib.util.module_from_spec(spec)
+loader.exec_module(cm)
 
 LEFT, RIGHT = 0x110, 0x111
+
+
+def start_as(name):
+    """Start a harmless process that goes by another name."""
+    return subprocess.Popen([name, "-c", "import time; time.sleep(30)"],
+                            executable=sys.executable, stderr=subprocess.DEVNULL)
 
 
 class FakeOutput:
@@ -59,7 +65,7 @@ class FakePad:
 class MapperTest(unittest.TestCase):
     def setUp(self):
         self.output, self.pad, self.calls = FakeOutput(), FakePad(), []
-        self.mapper = pm.Mapper(pm.Config(), self.output, self.calls.append,
+        self.mapper = cm.Mapper(cm.Config(), self.output, self.calls.append,
                                 lambda: self.calls.append("keyboard"))
 
     def press(self, *names):
@@ -108,7 +114,7 @@ class MapperTest(unittest.TestCase):
         self.assertEqual(self.output.events, [])
 
     def test_custom_combo_replaces_the_single_button_action(self):
-        self.mapper.config = pm.Config("[buttons]\nlb+a = alt+tab\nlb+a+b = f5\n")
+        self.mapper.config = cm.Config("[buttons]\nlb+a = alt+tab\nlb+a+b = f5\n")
         self.press("lb", "a")
         self.lift("a")
         self.assertEqual(self.output.events, [(56, True), (15, True), (15, False), (56, False)])
@@ -133,7 +139,7 @@ class MapperTest(unittest.TestCase):
         self.pad.sticks["left"] = (0.0, 1.0)
         self.press("lb")
         self.mapper.tick([self.pad], 0.1)
-        self.assertEqual(self.output.events, [(pm.REL_Y, 45)])
+        self.assertEqual(self.output.events, [(cm.REL_Y, 45)])
 
     def test_scroll_up_is_positive_and_sends_whole_notches(self):
         self.pad.sticks["right"] = (0.0, -1.0)
@@ -142,12 +148,12 @@ class MapperTest(unittest.TestCase):
         total = {}
         for code, value in self.output.events:
             total[code] = total.get(code, 0) + value
-        self.assertEqual(total, {pm.REL_WHEEL_HI_RES: 360, pm.REL_WHEEL: 3})
+        self.assertEqual(total, {cm.REL_WHEEL_HI_RES: 360, cm.REL_WHEEL: 3})
 
 
 class ConfigTest(unittest.TestCase):
     def test_overrides_keep_other_defaults(self):
-        config = pm.Config("[buttons]\nx = ctrl+c  # copy\nrb = none\n[combos]\ntoggle = l3+r3\n")
+        config = cm.Config("[buttons]\nx = ctrl+c  # copy\nrb = none\n[combos]\ntoggle = l3+r3\n")
         self.assertEqual(config.buttons["x"], (29, 46))
         self.assertEqual(config.buttons["rb"], ())
         self.assertEqual(config.buttons["rt"], (LEFT,))
@@ -159,14 +165,14 @@ class ConfigTest(unittest.TestCase):
                      "[pointer]\ndeadzone = 1", "[pointer]\nspeed = nan", "nonsense",
                      "[buttons]\nview+menu = a", "[buttons]\na+b = x\nb+a = y",
                      "[buttons]\na+a = x", "[combos]\nkeyboard = menu+view"):
-            with self.subTest(text), self.assertRaises(pm.ConfigError):
-                pm.Config(text)
+            with self.subTest(text), self.assertRaises(cm.ConfigError):
+                cm.Config(text)
 
 
     def test_edit_keeps_comments_and_layout(self):
         text = ("# mine\n[pointer]\nspeed = 900  # just right\n\n[buttons]\n"
                 "a = enter\nview+a = alt+tab\nview+b = f5\n\n[general]\ngrab = no\n")
-        result = pm.edit_config(text, {
+        result = cm.edit_config(text, {
             "pointer": {"speed": "1200", "curve": "3", "deadzone": "0.15"},
             "buttons": {"a": "tab", "view+b": "f5", "lb+x": "ctrl+c"},
             "keyboard": {"command": "my-osk --toggle"}})
@@ -174,15 +180,82 @@ class ConfigTest(unittest.TestCase):
             "# mine\n[pointer]\nspeed = 1200  # just right\ncurve = 3\n\n[buttons]\n"
             "a = tab\nview+b = f5\nlb+x = ctrl+c\n\n[general]\ngrab = no\n"
             "\n[keyboard]\ncommand = my-osk --toggle\n"))
-        raw = pm.Config(pm.DEFAULT_CONFIG).raw
-        self.assertEqual(pm.edit_config(pm.DEFAULT_CONFIG, raw), pm.DEFAULT_CONFIG)
+        raw = cm.Config(cm.DEFAULT_CONFIG).raw
+        self.assertEqual(cm.edit_config(cm.DEFAULT_CONFIG, raw), cm.DEFAULT_CONFIG)
 
     def test_edit_rejects_bad_values(self):
         for wanted in ({"pointer": {"speed": "fast"}}, {"pointer": {"bogus": "1"}},
                        {"bogus": {"a": "1"}}, {"keyboard": {"command": "x\n[general]"}},
                        {"keyboard": {"command": "x # y"}}, {"pointer": {"speed": 5}}):
-            with self.subTest(wanted), self.assertRaises(pm.ConfigError):
-                pm.edit_config(pm.DEFAULT_CONFIG, wanted)
+            with self.subTest(wanted), self.assertRaises(cm.ConfigError):
+                cm.edit_config(cm.DEFAULT_CONFIG, wanted)
+
+
+    def test_edit_adds_and_removes_automations(self):
+        text = cm.edit_config(cm.DEFAULT_CONFIG, {"automations": {"my game.exe": "pause"}})
+        self.assertEqual(cm.Config(text).automations, {"my game.exe": "pause"})
+        text = cm.edit_config(text, {"automations": {"kodi": "resume"}})
+        self.assertEqual(cm.Config(text).automations, {"kodi": "resume"})
+        text = cm.edit_config(text, {"automations": {}})
+        self.assertEqual(text, cm.DEFAULT_CONFIG)
+        with self.assertRaises(cm.ConfigError):
+            cm.edit_config(text, {"automations": {"kodi": "explode"}})
+
+
+class AutomationTest(unittest.TestCase):
+    def find(self, rules, *processes):
+        return cm.find_automation(rules, [(1, set(names), "") for names in processes])
+
+    def test_matching(self):
+        self.assertIsNone(self.find({"kodi": "pause"}, ["kodi-helper"], ["bash"]))
+        self.assertEqual(self.find({"kodi": "pause"}, ["bash"], ["kodi"]), ("kodi", "pause"))
+        self.assertEqual(self.find({"steam_app_*": "pause"}, ["steam_app_220"]),
+                         ("steam_app_*", "pause"))
+        # The kernel cuts names to 15 characters.
+        self.assertEqual(self.find({"averylonggamename": "pause"}, ["averylonggamena"]),
+                         ("averylonggamename", "pause"))
+        self.assertEqual(self.find({"a.c": "pause"}, ["abc"]), None)
+
+    def test_pause_wins(self):
+        rules = {"kodi": "resume", "steam-game": "pause"}
+        self.assertEqual(self.find(rules, ["kodi"], ["steam-game"]), ("steam-game", "pause"))
+        self.assertEqual(self.find(rules, ["kodi"]), ("kodi", "resume"))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "needs /proc")
+    def test_real_processes(self):
+        for name, expected, label in (
+                ("Z:\\Games\\Some Long Name.exe", "some long name.exe", "Some Long Name.exe"),
+                ("/x/reaper", "reaper", None),
+                ("other", os.path.basename(os.path.realpath(sys.executable)), None)):
+            process = start_as(name)
+            try:
+                time.sleep(0.1)
+                found = {pid: (names, text) for pid, names, text in cm.list_processes()}
+                self.assertIn(expected, found[process.pid][0])
+                if label:
+                    self.assertEqual(found[process.pid][1], label)
+            finally:
+                process.kill()
+                process.wait()
+        # Same command line as Steam's wrapper.
+        process = subprocess.Popen(["/x/reaper", "SteamLaunch", "AppId=220"],
+                                   executable=sys.executable, stdin=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, cwd=self.steam_folder())
+        try:
+            time.sleep(0.3)
+            self.assertIn(process.pid, [pid for pid, names, _ in cm.list_processes()
+                                        if cm.STEAM_GAME in names])
+        finally:
+            process.kill()
+            process.communicate()
+
+    def steam_folder(self):
+        """A folder where "SteamLaunch" is a script, for Python to run."""
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        with open(folder.name + "/SteamLaunch", "w") as file:
+            file.write("import time; time.sleep(9)")
+        return folder.name
 
 
 class SettingsTest(unittest.TestCase):
@@ -193,7 +266,7 @@ class SettingsTest(unittest.TestCase):
         environ.start()
         self.addCleanup(environ.stop)
         self.path = self.folder.name + "/config.ini"
-        self.server = pm.SettingsServer(self.path)
+        self.server = cm.SettingsServer(self.path)
         thread = threading.Thread(target=self.server.serve_forever, args=(0.05,))
         thread.start()
         self.addCleanup(self.server.server_close)
@@ -215,6 +288,7 @@ class SettingsTest(unittest.TestCase):
         token = self.server.token
         self.assertEqual(self.post("load")[0], 403)
         self.assertEqual(self.post("load", key=token)[0], 403)
+        self.assertEqual(self.post("claim", {"token": "wrong"})[0], 403)
         status, answer = self.post("claim", {"token": token})
         self.assertEqual(status, 200)
         self.assertEqual(self.post("load", key=answer["key"])[0], 200)
@@ -228,14 +302,14 @@ class SettingsTest(unittest.TestCase):
         config["pointer"]["speed"] = "777"
         config["buttons"]["view+a"] = "alt+tab"
         self.assertEqual(self.post("save", {"config": config}, key)[0], 200)
-        saved = pm.load_config(self.path)
+        saved = cm.load_config(self.path)
         self.assertEqual(saved.speed, 777)
         self.assertEqual(saved.mappings, {frozenset(("view", "a")): (56, 15)})
         config["pointer"]["speed"] = "-1"
         self.assertEqual(self.post("save", {"config": config}, key)[0], 400)
-        self.assertEqual(pm.load_config(self.path).speed, 777)
+        self.assertEqual(cm.load_config(self.path).speed, 777)
         self.assertEqual(self.post("reset", key=key)[1]["config"]["pointer"]["speed"], "1500")
-        self.assertEqual(pm.load_config(self.path + ".bak").speed, 777)
+        self.assertEqual(cm.load_config(self.path + ".bak").speed, 777)
 
     def test_broken_file_is_reported_and_replaced_on_save(self):
         with open(self.path, "w") as file:
@@ -244,7 +318,7 @@ class SettingsTest(unittest.TestCase):
         answer = self.post("load", key=key)[1]
         self.assertIn("fast", answer["problem"])
         self.assertEqual(self.post("save", {"config": answer["config"]}, key)[0], 200)
-        self.assertEqual(pm.load_config(self.path).speed, 1500)
+        self.assertEqual(cm.load_config(self.path).speed, 1500)
         self.assertTrue(os.path.exists(self.path + ".bak"))
 
 
@@ -259,53 +333,53 @@ class UpdateTest(unittest.TestCase):
         self.tag("v99.1.0", 'touch "%s"' % self.marker)
         for name, value in (("download", lambda url: self.answers[url]),
                             ("HERE", "/installed"), ("data_folder", lambda: "/installed")):
-            patch = mock.patch.object(pm, name, value)
+            patch = mock.patch.object(cm, name, value)
             patch.start()
             self.addCleanup(patch.stop)
 
     def tag(self, tag, installer, version="99.1.0", extra=()):
-        self.answers[pm.LATEST_URL] = json.dumps({"tag_name": tag, "body": "News"}).encode()
+        self.answers[cm.LATEST_URL] = json.dumps({"tag_name": tag, "body": "News"}).encode()
         data = io.BytesIO()
         with tarfile.open(fileobj=data, mode="w:gz") as tar:
-            for name, content in (("padmouse", '__version__ = "%s"\n' % version),
+            for name, content in (("couchmouse", '__version__ = "%s"\n' % version),
                                   ("install.sh", installer)) + tuple(extra):
-                info = tarfile.TarInfo("padmouse-99/" + name)
+                info = tarfile.TarInfo("couchmouse-99/" + name)
                 info.size = len(content)
                 tar.addfile(info, io.BytesIO(content.encode()))
-        self.answers[pm.ARCHIVE_URL % tag] = data.getvalue()
+        self.answers[cm.ARCHIVE_URL % tag] = data.getvalue()
 
     def test_only_newer_versions_are_offered(self):
-        self.assertEqual(pm.check_update(), {"version": "99.1.0", "tag": "v99.1.0", "notes": "News"})
-        for tag in ("v0.9", "v" + pm.__version__):
+        self.assertEqual(cm.check_update(), {"version": "99.1.0", "tag": "v99.1.0", "notes": "News"})
+        for tag in ("v0.9", "v" + cm.__version__):
             self.tag(tag, "")
-            self.assertIsNone(pm.check_update())
+            self.assertIsNone(cm.check_update())
         self.tag("v2/../../x", "")
-        with self.assertRaises(pm.UpdateError):
-            pm.check_update()
+        with self.assertRaises(cm.UpdateError):
+            cm.check_update()
 
     def test_install_runs_the_installer(self):
-        pm.install_update(pm.check_update())
+        cm.install_update(cm.check_update())
         self.assertTrue(os.path.exists(self.marker))
 
     def test_failures_are_reported(self):
         self.tag("v99.1.0", "echo no password; exit 1")
-        with self.assertRaisesRegex(pm.UpdateError, "no password"):
-            pm.install_update(pm.check_update())
+        with self.assertRaisesRegex(cm.UpdateError, "no password"):
+            cm.install_update(cm.check_update())
         self.tag("v99.1.0", 'touch "%s"' % self.marker, version="1.0.0")
-        with self.assertRaisesRegex(pm.UpdateError, "nothing was changed"):
-            pm.install_update(pm.check_update())
-        self.answers[pm.ARCHIVE_URL % "v99.1.0"] = b"junk"
-        with self.assertRaisesRegex(pm.UpdateError, "damaged"):
-            pm.install_update(pm.check_update())
-        with mock.patch.object(pm, "HERE", "/some/checkout"):
-            with self.assertRaisesRegex(pm.UpdateError, "git pull"):
-                pm.install_update(pm.check_update())
+        with self.assertRaisesRegex(cm.UpdateError, "nothing was changed"):
+            cm.install_update(cm.check_update())
+        self.answers[cm.ARCHIVE_URL % "v99.1.0"] = b"junk"
+        with self.assertRaisesRegex(cm.UpdateError, "damaged"):
+            cm.install_update(cm.check_update())
+        with mock.patch.object(cm, "HERE", "/some/checkout"):
+            with self.assertRaisesRegex(cm.UpdateError, "git pull"):
+                cm.install_update(cm.check_update())
         self.assertFalse(os.path.exists(self.marker))
 
     def test_archive_cannot_write_outside_its_folder(self):
         name = "escaped-%d" % os.getpid()
         self.tag("v99.1.0", "true", extra=[("../../" + name, "x")])
-        pm.install_update(pm.check_update())
+        cm.install_update(cm.check_update())
         self.assertFalse(os.path.exists(os.path.join(tempfile.gettempdir(), name)))
 
 
@@ -318,22 +392,22 @@ class FakeController:
     def __init__(self, layout, name=b"Fake Xbox Controller"):
         self.layout = layout
         self.fd = os.open("/dev/uinput", os.O_RDWR | os.O_NONBLOCK)
-        for kind in (pm.EV_KEY, pm.EV_ABS, pm.EV_FF):
-            fcntl.ioctl(self.fd, pm.UI_SET_EVBIT, kind)
+        for kind in (cm.EV_KEY, cm.EV_ABS, cm.EV_FF):
+            fcntl.ioctl(self.fd, cm.UI_SET_EVBIT, kind)
         for code in (0x130, 0x131, 0x133, 0x134, 0x136, 0x137, 0x13A, 0x13B, 0x13C, 0x13D, 0x13E):
-            fcntl.ioctl(self.fd, pm.UI_SET_KEYBIT, code)
-        fcntl.ioctl(self.fd, pm._iow("U", 107, 4), pm.FF_RUMBLE)
+            fcntl.ioctl(self.fd, cm.UI_SET_KEYBIT, code)
+        fcntl.ioctl(self.fd, cm._iow("U", 107, 4), cm.FF_RUMBLE)
         axes = {axis: layout["sticks"] for axis in (0, 1) + layout["right"]}
         axes.update({axis: (0, layout["top"]) for axis in layout["triggers"]})
         axes.update({0x10: (-1, 1), 0x11: (-1, 1)})
         for axis, (low, high) in axes.items():
-            fcntl.ioctl(self.fd, pm._iow("U", 103, 4), axis)
+            fcntl.ioctl(self.fd, cm._iow("U", 103, 4), axis)
             start = (low + high) // 2 if axis not in layout["triggers"] else 0
-            fcntl.ioctl(self.fd, pm._iow("U", 4, 28),
+            fcntl.ioctl(self.fd, cm._iow("U", 4, 28),
                         struct.pack("@H2x6i", axis, start, low, high, 0, 0, 0))
-        fcntl.ioctl(self.fd, pm.UI_DEV_SETUP,
+        fcntl.ioctl(self.fd, cm.UI_DEV_SETUP,
                     struct.pack("@4H80sI", 3, 0x045E, 0x028E, 1, name, 16))
-        fcntl.ioctl(self.fd, pm.UI_DEV_CREATE)
+        fcntl.ioctl(self.fd, cm.UI_DEV_CREATE)
         self.uploads, self.played, self.open = [], [], True
         self.thread = threading.Thread(target=self._force_feedback)
         self.thread.start()
@@ -344,35 +418,35 @@ class FakeController:
         while self.open:
             if not select.select([self.fd], [], [], 0.1)[0]:
                 continue
-            _, _, kind, code, value = pm.EVENT.unpack(os.read(self.fd, pm.EVENT.size))
-            if kind == pm.EV_FF:
+            _, _, kind, code, value = cm.EVENT.unpack(os.read(self.fd, cm.EVENT.size))
+            if kind == cm.EV_FF:
                 self.played.append((code, value))
             elif kind == 0x0101:  # EV_UINPUT; code 1 = upload, 2 = erase
                 data = bytearray(size if code == 1 else 12)
                 struct.pack_into("@I", data, 0, value)
                 begin = 200 if code == 1 else 202
-                fcntl.ioctl(self.fd, pm._ioc(3, "U", begin, len(data)), data)
+                fcntl.ioctl(self.fd, cm._ioc(3, "U", begin, len(data)), data)
                 if code == 1:
                     effect = data[8:]
                     self.uploads.append((struct.unpack_from("@Hh", effect),
                                          struct.unpack_from("@H", effect, 10)[0],
                                          struct.unpack_from("@HH", effect, 16)))
-                fcntl.ioctl(self.fd, pm._iow("U", begin + 1, len(data)), data)
+                fcntl.ioctl(self.fd, cm._iow("U", begin + 1, len(data)), data)
 
     def send(self, kind, code, value):
-        os.write(self.fd, pm.EVENT.pack(0, 0, kind, code, value)
-                 + pm.EVENT.pack(0, 0, pm.EV_SYN, 0, 0))
+        os.write(self.fd, cm.EVENT.pack(0, 0, kind, code, value)
+                 + cm.EVENT.pack(0, 0, cm.EV_SYN, 0, 0))
 
     def key(self, *codes, value):
         for code in codes:
-            self.send(pm.EV_KEY, code, value)
+            self.send(cm.EV_KEY, code, value)
 
     def stick(self, axis, position):
         low, high = self.layout["sticks"]
-        self.send(pm.EV_ABS, axis, round(low + (position + 1) / 2 * (high - low)))
+        self.send(cm.EV_ABS, axis, round(low + (position + 1) / 2 * (high - low)))
 
     def trigger(self, index, amount):
-        self.send(pm.EV_ABS, self.layout["triggers"][index], round(amount * self.layout["top"]))
+        self.send(cm.EV_ABS, self.layout["triggers"][index], round(amount * self.layout["top"]))
 
     def close(self):
         if self.open:
@@ -393,7 +467,7 @@ class Listener:
                         self.fd = os.open("/dev/input/" + node, os.O_RDONLY | os.O_NONBLOCK)
                     except OSError:
                         continue
-                    label = fcntl.ioctl(self.fd, pm._ior("E", 6, 256), bytes(256))
+                    label = fcntl.ioctl(self.fd, cm._ior("E", 6, 256), bytes(256))
                     if label.split(b"\0")[0] == name:
                         return
                     os.close(self.fd)
@@ -407,11 +481,11 @@ class Listener:
             left = deadline - time.monotonic()
             if not select.select([self.fd], [], [], max(0, left))[0] or left <= 0:
                 return found
-            data = os.read(self.fd, pm.EVENT.size * 256)
-            assert (pm.EV_SYN, pm.SYN_DROPPED) not in [
-                e[2:4] for e in pm.EVENT.iter_unpack(data)], "test listener overflowed"
-            found += [e[2:] for e in pm.EVENT.iter_unpack(data)
-                      if e[2] not in (pm.EV_SYN, pm.EV_FF)]  # rumble is echoed too
+            data = os.read(self.fd, cm.EVENT.size * 256)
+            assert (cm.EV_SYN, cm.SYN_DROPPED) not in [
+                e[2:4] for e in cm.EVENT.iter_unpack(data)], "test listener overflowed"
+            found += [e[2:] for e in cm.EVENT.iter_unpack(data)
+                      if e[2] not in (cm.EV_SYN, cm.EV_FF)]  # rumble is echoed too
 
 
 @unittest.skipUnless(os.access("/dev/uinput", os.W_OK) and os.path.isdir("/dev/input"),
@@ -423,15 +497,15 @@ class EndToEndTest(unittest.TestCase):
         self.folder = tempfile.TemporaryDirectory()
         self.env = dict(os.environ, XDG_RUNTIME_DIR=self.folder.name,
                         XDG_CONFIG_HOME=self.folder.name)
-        os.makedirs(self.folder.name + "/padmouse")
-        with open(self.folder.name + "/padmouse/config.ini", "w") as file:
+        os.makedirs(self.folder.name + "/couchmouse")
+        with open(self.folder.name + "/couchmouse/config.ini", "w") as file:
             file.write("[keyboard]\ncommand = touch %s/osk\n" % self.folder.name)
         self.pad = FakeController(self.layout)
         self.game = Listener(b"Fake Xbox Controller")
-        self.daemon = subprocess.Popen([sys.executable, PROGRAM], env=self.env,
+        self.daemon = subprocess.Popen([sys.executable, PROGRAM, "run"], env=self.env,
                                        stderr=subprocess.PIPE, text=True)
-        self.mouse = Listener(b"padmouse mouse")
-        self.keyboard = Listener(b"padmouse keyboard")
+        self.mouse = Listener(b"couchmouse mouse")
+        self.keyboard = Listener(b"couchmouse keyboard")
         while "connected" not in self.daemon.stderr.readline():
             self.assertIsNone(self.daemon.poll())
         time.sleep(0.2)
@@ -457,26 +531,26 @@ class EndToEndTest(unittest.TestCase):
         self.pad.stick(0, 1.0)
         moves = self.mouse.events(0.5)
         self.pad.stick(0, 0.0)
-        self.assertEqual({(kind, code) for kind, code, _ in moves}, {(pm.EV_REL, pm.REL_X)})
+        self.assertEqual({(kind, code) for kind, code, _ in moves}, {(cm.EV_REL, cm.REL_X)})
         self.assertAlmostEqual(sum(m[2] for m in moves), 750, delta=150)
         self.mouse.events()
 
         for index, code in ((1, LEFT), (0, RIGHT)):
             self.pad.trigger(index, 1)
-            self.assertEqual(self.mouse.events(), [(pm.EV_KEY, code, 1)])
+            self.assertEqual(self.mouse.events(), [(cm.EV_KEY, code, 1)])
             self.pad.trigger(index, 0)
-            self.assertEqual(self.mouse.events(), [(pm.EV_KEY, code, 0)])
+            self.assertEqual(self.mouse.events(), [(cm.EV_KEY, code, 0)])
 
         self.pad.stick(self.layout["right"][1], -1.0)
         scroll = self.mouse.events()
         self.pad.stick(self.layout["right"][1], 0.0)
-        self.assertTrue(any(c == pm.REL_WHEEL and v > 0 for _, c, v in scroll))
-        self.assertEqual({c for _, c, _ in scroll}, {pm.REL_WHEEL, pm.REL_WHEEL_HI_RES})
+        self.assertTrue(any(c == cm.REL_WHEEL and v > 0 for _, c, v in scroll))
+        self.assertEqual({c for _, c, _ in scroll}, {cm.REL_WHEEL, cm.REL_WHEEL_HI_RES})
 
         self.pad.key(0x130, value=1)
         self.pad.key(0x130, value=0)
-        self.pad.send(pm.EV_ABS, 0x11, -1)
-        self.pad.send(pm.EV_ABS, 0x11, 0)
+        self.pad.send(cm.EV_ABS, 0x11, -1)
+        self.pad.send(cm.EV_ABS, 0x11, 0)
         self.assertEqual(self.keyboard.events(),
                          [(1, 28, 1), (1, 28, 0), (1, 103, 1), (1, 103, 0)])
 
@@ -506,8 +580,8 @@ class EndToEndTest(unittest.TestCase):
 
     def test_rumble_confirms_toggle(self):
         self.assertEqual([(u[0][0], u[1], u[2]) for u in self.pad.uploads],
-                         [(pm.FF_RUMBLE, 450, (0xC000, 0xC000)),
-                          (pm.FF_RUMBLE, 150, (0x8000, 0x8000))])
+                         [(cm.FF_RUMBLE, 450, (0xC000, 0xC000)),
+                          (cm.FF_RUMBLE, 150, (0x8000, 0x8000))])
         self.toggle()
         self.toggle()
         time.sleep(0.2)
@@ -530,7 +604,7 @@ class EndToEndTest(unittest.TestCase):
     def test_reload_applies_new_settings_without_dropping_a_held_click(self):
         self.pad.trigger(1, 1)
         self.assertEqual(self.mouse.events(), [(1, LEFT, 1)])
-        with open(self.folder.name + "/padmouse/config.ini", "w") as file:
+        with open(self.folder.name + "/couchmouse/config.ini", "w") as file:
             file.write("[buttons]\nview+a = alt+tab\na = f5\n")
         self.command("reload")
         self.assertEqual(self.mouse.events(), [])
@@ -542,11 +616,50 @@ class EndToEndTest(unittest.TestCase):
         self.pad.key(0x130, 0x13A, value=0)
         self.assertEqual([e[1:] for e in self.keyboard.events()],
                          [(63, 1), (63, 0), (56, 1), (15, 1), (15, 0), (56, 0)])
-        with open(self.folder.name + "/padmouse/config.ini", "w") as file:
+        with open(self.folder.name + "/couchmouse/config.ini", "w") as file:
             file.write("broken")
         self.command("reload")
         time.sleep(0.2)
         self.assertEqual(self.command("status"), "active")
+
+    def test_automation_pauses_and_goes_back(self):
+        with open(self.folder.name + "/couchmouse/config.ini", "w") as file:
+            file.write("[automations]\ncm-test-game = pause\n")
+        self.command("reload")
+        for before in ("active", "paused"):
+            self.command("resume" if before == "active" else "pause")
+            game = start_as("cm-test-game")
+            time.sleep(2.5)
+            self.assertEqual(self.command("status"), "paused")
+            self.command("resume")  # taking over by hand still works
+            time.sleep(2.5)
+            self.assertEqual(self.command("status"), "active")
+            game.kill()
+            game.wait()
+            time.sleep(4.5)
+            self.assertEqual(self.command("status"), before)
+
+    def test_opening_the_app_starts_control_and_shows_settings(self):
+        self.command("stop")
+        self.daemon.wait(5)
+        opener = self.folder.name + "/xdg-open"
+        with open(opener, "w") as file:
+            file.write('#!/bin/sh\necho "$1" >> "%s/opened"\n' % self.folder.name)
+        os.chmod(opener, 0o755)
+        env = dict(self.env, PATH=self.folder.name + ":" + os.environ["PATH"])
+        for expected in (1, 2):  # the second time, control is already running
+            window = subprocess.Popen([sys.executable, PROGRAM], env=env,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(1.5)
+            window.terminate()
+            window.wait()
+            self.assertEqual(self.command("status"), "active")
+            with open(self.folder.name + "/opened") as file:
+                urls = file.read().split()
+            self.assertEqual(len(urls), expected)
+            self.assertTrue(urls[-1].startswith("http://127.0.0.1:"))
+        self.command("stop")
+        time.sleep(0.3)
 
     def test_unplug_releases_click_and_replug_reconnects(self):
         self.pad.trigger(1, 1)

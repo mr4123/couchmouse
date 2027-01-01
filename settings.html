@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>padmouse settings</title>
+<title>couchmouse settings</title>
 <link rel="icon" href="data:,">
 <style>
 :root {
@@ -80,7 +80,7 @@ output { min-width: 6.5ch; text-align: right; font-variant-numeric: tabular-nums
 </head>
 <body>
 <header><div>
-  <h1>padmouse</h1>
+  <h1>couchmouse</h1>
   <span id="status" role="status"></span>
   <button id="power" hidden></button>
   <span id="saved" role="status"></span>
@@ -105,9 +105,15 @@ output { min-width: 6.5ch; text-align: right; font-variant-numeric: tabular-nums
   <div class="panel" id="buttons"></div>
 
   <h2>Combos</h2>
-  <p class="hint">Buttons pressed together. The pause combo is the only thing padmouse reacts to while paused.</p>
+  <p class="hint">Buttons pressed together. The pause combo is the only thing couchmouse reacts to while paused.</p>
   <div class="panel" id="combos"></div>
   <p style="margin-top:12px"><button id="add">Add a combo</button></p>
+
+  <h2>Automations</h2>
+  <p class="hint">Pause or turn on controller control while a program is running. When it closes,
+    control goes back to how it was. If several apply, pausing wins. Your pause combo still works at any time.</p>
+  <div class="panel" id="automations"></div>
+  <p style="margin-top:12px"><button id="automate">Add an automation</button></p>
 
   <h2>Behavior</h2>
   <div class="panel" id="general"></div>
@@ -168,7 +174,7 @@ const KEY_LABELS = {
 const MOUSE = { mouse_left: "Left click", mouse_right: "Right click", mouse_middle: "Middle click",
                 precision: "Slow pointer (hold)" };
 
-let key = sessionStorage.getItem("key"), config, keys = [], combos = [], state = "", dead = false;
+let key = sessionStorage.getItem("key"), config, keys = [], combos = [], automations = [], running = [], state = "", dead = false;
 
 function percent(v) { return Math.round(v * 100) + "%"; }
 
@@ -201,7 +207,7 @@ function expire(text) {
   $("main").hidden = $("power").hidden = true;
   $("status").textContent = $("saved").textContent = "";
   $("status").hidden = true;
-  $("message").textContent = text || "This page has closed. Open padmouse from your app menu again.";
+  $("message").textContent = text || "This page has closed. Open couchmouse from your app menu again.";
 }
 
 /* --- saving --- */
@@ -223,9 +229,16 @@ function save() {
           if (name in buttons) throw new Error("Not saved: the combo " + name + " is there twice.");
           buttons[name] = combo.action || "none";
         }
-        await api("save", { config: { ...config, buttons } });
+        const rules = {};
+        for (const { name, action } of automations) {
+          const process = name.trim().toLowerCase();
+          if (!process) { unfinished = true; continue; }
+          if (process in rules) throw new Error("Not saved: there are two automations for " + process + ".");
+          rules[process] = action;
+        }
+        await api("save", { config: { ...config, buttons, automations: rules } });
         $("message").textContent = "";
-        $("saved").textContent = unfinished ? "Saved, except a combo that needs two buttons" : "Saved";
+        $("saved").textContent = unfinished ? "Saved, except an unfinished entry" : "Saved";
       } catch (error) {
         if (dead) return;
         $("saved").textContent = "";
@@ -340,6 +353,43 @@ function drawCombos() {
     }));
 }
 
+function drawAutomations() {
+  $("automations").hidden = !automations.length;
+  $("automations").replaceChildren(...automations.map((rule, i) => {
+    const label = "automation " + (i + 1);
+    const program = el("select", { "aria-label": "Program for " + label });
+    const option = (value, textContent) => el("option", { value, textContent });
+    const known = running.find(name => name.toLowerCase() === rule.name);
+    program.append(option("", "Choose a program…"), option("steam-game", "Any Steam game"));
+    if (rule.name && rule.name !== "steam-game" && !known) program.append(option(rule.name, rule.name));
+    const group = el("optgroup", { label: "Running now" });
+    group.append(...running.map(name => option(name.toLowerCase(), name)));
+    program.append(group, option("?other", "Type a name…"));
+    program.value = rule.name;
+    const typed = el("input", { type: "text", hidden: true, placeholder: "Process name, e.g. kodi",
+                                "aria-label": "Process name for " + label });
+    program.onchange = () => {
+      typed.hidden = program.value !== "?other";
+      if (!typed.hidden) { rule.name = typed.value; typed.focus(); }
+      else { rule.name = program.value; }
+      save();
+    };
+    typed.onchange = () => { rule.name = typed.value; save(); };
+    const action = el("select", { "aria-label": "Action for " + label },
+      option("pause", "Pause control"), option("resume", "Turn control on"));
+    action.value = rule.action;
+    action.onchange = () => { rule.action = action.value; save(); };
+    const remove = el("button", { textContent: "Remove", "aria-label": "Remove " + label });
+    remove.onclick = () => { automations.splice(i, 1); drawAutomations(); save(); };
+    return el("div", { className: "row" }, "While", program, typed, "is running", action,
+      el("span", { style: "flex:1" }), remove);
+  }));
+}
+
+async function loadProcesses() {
+  try { running = (await api("processes")).processes; } catch { /* typing a name still works */ }
+}
+
 function draw(data) {
   config = data.config;
   keys = data.keys;
@@ -347,6 +397,8 @@ function draw(data) {
   for (const [name, action] of Object.entries(config.buttons)) {
     if (name.includes("+")) combos.push({ buttons: name.split("+").map(b => b.trim()), action });
   }
+  automations = Object.entries(config.automations).map(([name, action]) => ({ name, action }));
+  drawAutomations();
   $("sliders").replaceChildren(...SLIDERS.map(([name, title, hint, min, max, step, format]) => {
     const value = +config.pointer[name];
     // Widen the range rather than misreport a hand-written value.
@@ -420,7 +472,7 @@ $("power").onclick = async () => {
   try {
     showStatus((await api("control", { command })).status);
     $("message").textContent = command === "start" && state === "stopped"
-      ? "padmouse couldn’t start. Run “padmouse” in a terminal to see why." : "";
+      ? "couchmouse couldn’t start. Run “couchmouse” in a terminal to see why." : "";
   } catch (error) { if (!dead) $("message").textContent = error.message; }
   $("power").disabled = false;
 };
@@ -429,6 +481,13 @@ $("add").onclick = () => {
   combos.push({ buttons: ["view", "", ""], action: "enter" });
   drawCombos();
   $("combos").lastElementChild.querySelectorAll("select")[1].focus();
+};
+
+$("automate").onclick = async () => {
+  await loadProcesses();
+  automations.push({ name: "", action: "pause" });
+  drawAutomations();
+  $("automations").lastElementChild.querySelector("select").focus();
 };
 
 $("reset").onclick = async () => {
@@ -469,6 +528,7 @@ $("install").onclick = async () => {
     key = (await api("claim", { token })).key;
     sessionStorage.setItem("key", key);
   }
+  await loadProcesses();
   draw(await api("load"));
   check();
   setInterval(async () => { if (!dead) try { showStatus((await api("status")).status); } catch {} }, 3000);
