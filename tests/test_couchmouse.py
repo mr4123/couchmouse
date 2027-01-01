@@ -20,8 +20,6 @@ import tempfile
 import threading
 import time
 import unittest
-import urllib.error
-import urllib.request
 from unittest import mock
 
 sys.dont_write_bytecode = True
@@ -258,68 +256,26 @@ class AutomationTest(unittest.TestCase):
         return folder.name
 
 
-class SettingsTest(unittest.TestCase):
+class SaveTest(unittest.TestCase):
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory()
         self.addCleanup(self.folder.cleanup)
-        environ = mock.patch.dict(os.environ, XDG_RUNTIME_DIR=self.folder.name)
-        environ.start()
-        self.addCleanup(environ.stop)
         self.path = self.folder.name + "/config.ini"
-        self.server = cm.SettingsServer(self.path)
-        thread = threading.Thread(target=self.server.serve_forever, args=(0.05,))
-        thread.start()
-        self.addCleanup(self.server.server_close)
-        self.addCleanup(thread.join)
-        self.addCleanup(self.server.shutdown)
 
-    def post(self, name, data=None, key="", host=None):
-        request = urllib.request.Request(
-            "http://%s/api/%s" % (self.server.host, name), json.dumps(data or {}).encode(),
-            {"X-Key": key, "Host": host or self.server.host})
-        try:
-            with urllib.request.urlopen(request, timeout=5) as response:
-                return response.status, json.load(response)
-        except urllib.error.HTTPError as error:
-            with error:
-                return error.code, json.load(error)
-
-    def test_only_the_page_with_the_token_gets_in(self):
-        token = self.server.token
-        self.assertEqual(self.post("load")[0], 403)
-        self.assertEqual(self.post("load", key=token)[0], 403)
-        self.assertEqual(self.post("claim", {"token": "wrong"})[0], 403)
-        status, answer = self.post("claim", {"token": token})
-        self.assertEqual(status, 200)
-        self.assertEqual(self.post("load", key=answer["key"])[0], 200)
-        self.assertEqual(self.post("load", key=answer["key"], host="evil.example")[0], 404)
-        self.assertEqual(self.post("claim", {"token": token})[0], 403, "token works once")
-        self.assertEqual(self.post("nothing", key=answer["key"])[0], 404)
-
-    def test_save_validates_and_reset_backs_up(self):
-        key = self.server.key
-        config = self.post("load", key=key)[1]["config"]
-        config["pointer"]["speed"] = "777"
-        config["buttons"]["view+a"] = "alt+tab"
-        self.assertEqual(self.post("save", {"config": config}, key)[0], 200)
-        saved = cm.load_config(self.path)
-        self.assertEqual(saved.speed, 777)
-        self.assertEqual(saved.mappings, {frozenset(("view", "a")): (56, 15)})
-        config["pointer"]["speed"] = "-1"
-        self.assertEqual(self.post("save", {"config": config}, key)[0], 400)
+    def test_reset_keeps_a_backup(self):
+        cm.save_config(self.path, {"pointer": {"speed": "777"}})
         self.assertEqual(cm.load_config(self.path).speed, 777)
-        self.assertEqual(self.post("reset", key=key)[1]["config"]["pointer"]["speed"], "1500")
+        cm.reset_config(self.path)
+        self.assertEqual(cm.load_config(self.path).speed, 1500)
         self.assertEqual(cm.load_config(self.path + ".bak").speed, 777)
 
-    def test_broken_file_is_reported_and_replaced_on_save(self):
+    def test_broken_file_is_replaced_but_kept(self):
         with open(self.path, "w") as file:
             file.write("[pointer]\nspeed = fast\n")
-        key = self.server.key
-        answer = self.post("load", key=key)[1]
-        self.assertIn("fast", answer["problem"])
-        self.assertEqual(self.post("save", {"config": answer["config"]}, key)[0], 200)
-        self.assertEqual(cm.load_config(self.path).speed, 1500)
-        self.assertTrue(os.path.exists(self.path + ".bak"))
+        cm.save_config(self.path, {"pointer": {"speed": "800"}})
+        self.assertEqual(cm.load_config(self.path).speed, 800)
+        with open(self.path + ".bak") as file:
+            self.assertIn("fast", file.read())
 
 
 class UpdateTest(unittest.TestCase):
@@ -639,25 +595,22 @@ class EndToEndTest(unittest.TestCase):
             time.sleep(4.5)
             self.assertEqual(self.command("status"), before)
 
-    def test_opening_the_app_starts_control_and_shows_settings(self):
+    def test_opening_the_app_starts_control(self):
         self.command("stop")
         self.daemon.wait(5)
-        opener = self.folder.name + "/xdg-open"
-        with open(opener, "w") as file:
-            file.write('#!/bin/sh\necho "$1" >> "%s/opened"\n' % self.folder.name)
-        os.chmod(opener, 0o755)
-        env = dict(self.env, PATH=self.folder.name + ":" + os.environ["PATH"])
-        for expected in (1, 2):  # the second time, control is already running
-            window = subprocess.Popen([sys.executable, PROGRAM], env=env,
-                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            time.sleep(1.5)
-            window.terminate()
-            window.wait()
-            self.assertEqual(self.command("status"), "active")
-            with open(self.folder.name + "/opened") as file:
-                urls = file.read().split()
-            self.assertEqual(len(urls), expected)
-            self.assertTrue(urls[-1].startswith("http://127.0.0.1:"))
+        env = dict(self.env, QT_QPA_PLATFORM="offscreen")
+        windows = [subprocess.Popen([sys.executable, PROGRAM], env=env, stderr=subprocess.DEVNULL)]
+        time.sleep(2.5)
+        self.assertEqual(self.command("status"), "active")
+        if cm.find_qt_python():
+            self.assertIsNone(windows[0].poll(), "the window should stay open")
+            # Opening it again shows the same window instead of a second one.
+            self.assertEqual(subprocess.run([sys.executable, PROGRAM], env=env, timeout=10,
+                                            stderr=subprocess.DEVNULL).returncode, 0)
+            self.assertIsNone(windows[0].poll())
+            windows[0].terminate()
+        windows[0].wait(5)
+        self.assertEqual(self.command("status"), "active", "control outlives the window")
         self.command("stop")
         time.sleep(0.3)
 

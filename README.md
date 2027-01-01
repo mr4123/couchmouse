@@ -9,7 +9,7 @@ you start a game.
 - A settings window for sensitivity, button mappings and your own combos.
 - Automations that pause it while a game or any other program is running.
 - Updates itself from this repo's releases.
-- No dependencies beyond Python 3.8+.
+- Needs only Python 3.8+, plus PyQt6 for the settings window.
 
 ## Install
 
@@ -20,8 +20,10 @@ cd couchmouse
 ```
 
 This installs to your home folder, adds an app menu entry, and starts couchmouse
-at login. It uses `sudo` once, for a udev rule that lets you create virtual input
-devices. To remove everything, run `./install.sh --uninstall`.
+at login. It uses `sudo` for a udev rule that lets you create virtual input
+devices, and to install PyQt6 from your distro if you don't have it. If your
+distro can't provide PyQt6, a private copy is downloaded into couchmouse's own
+folder instead. To remove couchmouse, run `./install.sh --uninstall`.
 
 Open **couchmouse** from your app menu, or run `couchmouse`, to start it and see
 its settings. At login it starts in the background, without opening a window.
@@ -94,8 +96,8 @@ For anything else, set `command` under `[keyboard]` in the config.
 
 ## Configuration
 
-Open **couchmouse** from your app menu, or run `couchmouse`. The settings open in
-your web browser and changes apply right away. You can:
+Open **couchmouse** from your app menu, or run `couchmouse`. Changes apply right
+away. You can:
 
 - adjust pointer speed, acceleration, deadzone, scrolling and trigger pull
 - choose what every button does: a click, a key, or a shortcut like Ctrl+C
@@ -135,6 +137,10 @@ Steam.
 
 **The pointer drifts.** Raise `deadzone` in the config.
 
+**The settings window doesn't open.** Run `couchmouse settings` in a terminal to
+see why. If PyQt6 is missing, run `./install.sh` again or install it from your
+distro: `python3-pyqt6` on Debian, Ubuntu and Fedora, `python-pyqt6` on Arch.
+
 **NixOS.** Skip `install.sh`. Set `hardware.uinput.enable = true`, add yourself
 to the `uinput` group, and run `couchmouse run` from your session's autostart.
 
@@ -144,8 +150,6 @@ The udev rule lets programs run by the logged-in user create virtual input
 devices, which means they can simulate typing and clicking. Steam installs the
 same rule. The rule is removed when you uninstall.
 
-The settings page is served by couchmouse itself, only to your own computer and
-only while it is open. Its address works once, so other users can't reuse it.
 Updates are downloaded over HTTPS from this repo's releases.
 
 ## Tests
@@ -155,8 +159,8 @@ sudo python3 -m unittest discover tests
 ```
 
 Root is needed for the end-to-end tests, which drive couchmouse with a fake
-controller. Stop any running copy first with `couchmouse stop`. Without root, only the mapping tests
-run.
+controller. Stop any running copy first with `couchmouse stop`. The settings
+window tests need PyQt6 but no display. Tests that can't run are skipped.
 
 ## Releasing
 

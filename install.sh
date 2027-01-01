@@ -24,6 +24,37 @@ stop_running() {
     done
 }
 
+venv="$data/couchmouse/venv"
+
+has_qt() {
+    python3 -c 'import PyQt6.QtWidgets, PyQt6.QtNetwork' 2>/dev/null ||
+        python3 -c 'import PySide6.QtWidgets, PySide6.QtNetwork' 2>/dev/null ||
+        "$venv/bin/python" -c 'import PyQt6.QtWidgets, PyQt6.QtNetwork' 2>/dev/null
+}
+
+# The settings window needs Qt. The distro's package matches the desktop's look;
+# a private copy is the fallback, such as on distros with a read-only system.
+install_qt() {
+    has_qt && return
+    if [ -t 0 ] || sudo -n true 2>/dev/null; then
+        echo "Installing PyQt6 for the settings window (needs sudo)..."
+        if command -v pacman; then sudo pacman -S --needed --noconfirm python-pyqt6
+        elif command -v apt-get; then sudo apt-get install -y python3-pyqt6
+        elif command -v dnf; then sudo dnf install -y python3-pyqt6
+        elif command -v zypper; then sudo zypper --non-interactive install python3-PyQt6
+        elif command -v apk; then sudo apk add py3-qt6
+        elif command -v xbps-install; then sudo xbps-install -y python3-PyQt6
+        fi >/dev/null || true
+        has_qt && return
+    fi
+    echo "Downloading a private copy of PyQt6..."
+    python3 -m venv --clear "$venv" && "$venv/bin/python" -m pip install -q PyQt6 || true
+    has_qt && return
+    rm -rf "$venv"
+    echo "Couldn't install PyQt6. Controller control works, but the settings window" >&2
+    echo "won't open until you install PyQt6 from your distro's packages." >&2
+}
+
 if [ "$(id -u)" -eq 0 ]; then
     echo "Run this as your normal user. It uses sudo where needed." >&2
     exit 1
@@ -31,7 +62,8 @@ fi
 
 if [ "${1:-}" = "--uninstall" ]; then
     stop_running "$bin" || true
-    rm -f "$bin" "$desktop" "$autostart" "$data/couchmouse/couchmouse" "$data/couchmouse/settings.html"
+    rm -f "$bin" "$desktop" "$autostart" "$data/couchmouse/couchmouse" "$data/couchmouse/couchmouse_gui.py"
+    rm -rf "$data/couchmouse/venv"
     rmdir "$data/couchmouse" 2>/dev/null || true
     echo "Removing the udev rule (needs sudo)..."
     sudo rm -f "$rules" "$module"
@@ -67,6 +99,8 @@ if ! cmp -s "$here/60-couchmouse.rules" "$rules" || [ ! -e "$module" ] || [ -e "
     sudo udevadm settle 2>/dev/null || true
 fi
 
+install_qt
+
 restart=no
 if stop_running "$bin"; then restart=yes; fi
 
@@ -86,7 +120,8 @@ fi
 
 # A symlink keeps the program next to its settings page.
 mkdir -p "$data/couchmouse" "$(dirname "$bin")" "$(dirname "$desktop")" "$(dirname "$autostart")"
-install -m 644 "$here/settings.html" "$data/couchmouse/settings.html"
+install -m 644 "$here/couchmouse_gui.py" "$data/couchmouse/couchmouse_gui.py"
+rm -f "$data/couchmouse/settings.html"  # the browser page used before 1.3
 install -m 755 "$here/couchmouse" "$data/couchmouse/couchmouse"
 ln -sf "$data/couchmouse/couchmouse" "$bin"
 
