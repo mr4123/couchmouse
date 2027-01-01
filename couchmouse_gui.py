@@ -290,6 +290,7 @@ class Window(W.QMainWindow):
         header.addStretch()
         header.addWidget(self.power)
         self.problem = W.QLabel(wordWrap=True, visible=False)
+        self.problem.setTextFormat(Qt.TextFormat.PlainText)  # may quote the config file
         self.tabs = W.QTabWidget()
         body = W.QWidget()
         layout = W.QVBoxLayout(body)

@@ -4,6 +4,8 @@
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
+# Python imports from the current folder, which could be one full of downloads.
+cd /
 data="${XDG_DATA_HOME:-$HOME/.local/share}"
 bin="$HOME/.local/bin/couchmouse"
 desktop="$data/applications/couchmouse.desktop"
@@ -48,7 +50,7 @@ install_qt() {
         has_qt && return
     fi
     echo "Downloading a private copy of PyQt6..."
-    python3 -m venv --clear "$venv" && "$venv/bin/python" -m pip install -q PyQt6 || true
+    python3 -m venv --clear "$venv" && "$venv/bin/python" -m pip install -q --only-binary :all: PyQt6 || true
     has_qt && return
     rm -rf "$venv"
     echo "Couldn't install PyQt6. Controller control works, but the settings window" >&2

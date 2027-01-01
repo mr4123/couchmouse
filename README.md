@@ -118,13 +118,18 @@ goes online at any other time.
 ## Troubleshooting
 
 **No access to /dev/uinput.** Reboot after installing. If that doesn't help,
-your distro may not use logind or elogind, which grants the access. Put yourself
-in the `input` group, change the rule in `/etc/udev/rules.d/60-couchmouse.rules`
-to the line below, and reboot:
+your distro may not use logind or elogind, which grants the access. Use a group
+of its own instead: run `sudo groupadd couchmouse` and
+`sudo usermod -aG couchmouse $USER`, put these lines in
+`/etc/udev/rules.d/61-couchmouse-group.rules`, and reboot:
 
 ```
-KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput"
+KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="couchmouse", MODE="0660", OPTIONS+="static_node=uinput"
+KERNEL=="event*", SUBSYSTEM=="input", ENV{ID_INPUT_JOYSTICK}=="1", GROUP="couchmouse", MODE="0660"
 ```
+
+Don't add yourself to the `input` group, as some guides suggest. That lets every
+program you run record everything typed on your keyboard.
 
 **Controller not detected.** Run `couchmouse stop`, then `couchmouse run` in a
 terminal; it logs each controller it finds. The kernel has drivers for most Xbox controllers over USB
@@ -146,11 +151,20 @@ to the `uinput` group, and run `couchmouse run` from your session's autostart.
 
 ## Security
 
-The udev rule lets programs run by the logged-in user create virtual input
-devices, which means they can simulate typing and clicking. Steam installs the
-same rule. The rule is removed when you uninstall.
-
-Updates are downloaded over HTTPS from this repo's releases.
+- **Simulated input.** The udev rule lets programs run by the logged-in user
+  create virtual input devices, so any of them can simulate typing and clicking,
+  not only couchmouse. Steam installs the same rule. Uninstalling removes it.
+- **No special privileges.** couchmouse runs as your normal user and never reads
+  your keyboard. Only `install.sh` uses `sudo`.
+- **Other users.** Control stops when you log out or switch to another user, and
+  other users' programs can't trigger your automations.
+- **Updates** come over HTTPS from this repo's releases, which are tracked by
+  GitHub's permanent repo number, so nobody can take them over by claiming an
+  old name. Releases aren't signed: whoever controls the GitHub account controls
+  the updates.
+- **Network.** couchmouse goes online only to check for and download updates.
+- **The on-screen keyboard command** in the config runs in a shell. Don't copy a
+  config from someone you don't trust.
 
 ## Tests
 

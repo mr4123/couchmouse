@@ -247,6 +247,16 @@ class AutomationTest(unittest.TestCase):
             process.kill()
             process.communicate()
 
+    @unittest.skipUnless(sys.platform.startswith("linux") and os.getuid() == 0, "needs root")
+    def test_other_users_are_ignored(self):
+        process = subprocess.Popen(["/bin/sleep", "9"], preexec_fn=lambda: os.setuid(1234))
+        try:
+            time.sleep(0.1)
+            self.assertNotIn(process.pid, [pid for pid, _, _ in cm.list_processes()])
+        finally:
+            process.kill()
+            process.wait()
+
     def steam_folder(self):
         """A folder where "SteamLaunch" is a script, for Python to run."""
         folder = tempfile.TemporaryDirectory()
@@ -268,6 +278,14 @@ class SaveTest(unittest.TestCase):
         cm.reset_config(self.path)
         self.assertEqual(cm.load_config(self.path).speed, 1500)
         self.assertEqual(cm.load_config(self.path + ".bak").speed, 777)
+
+    def test_private_config_stays_private(self):
+        cm.reset_config(self.path)
+        os.chmod(self.path, 0o600)
+        cm.save_config(self.path, {"pointer": {"speed": "777"}})
+        cm.reset_config(self.path)
+        for path in (self.path, self.path + ".bak"):
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
 
     def test_broken_file_is_replaced_but_kept(self):
         with open(self.path, "w") as file:
@@ -331,6 +349,19 @@ class UpdateTest(unittest.TestCase):
             with self.assertRaisesRegex(cm.UpdateError, "git pull"):
                 cm.install_update(cm.check_update())
         self.assertFalse(os.path.exists(self.marker))
+
+    def test_archive_cannot_fill_the_disk(self):
+        self.tag("v99.1.0", 'touch "%s"' % self.marker, extra=[("big", "0" * 51_000_000)])
+        with self.assertRaisesRegex(cm.UpdateError, "unpacks to more"):
+            cm.install_update(cm.check_update())
+        self.assertFalse(os.path.exists(self.marker))
+
+    def test_redirects_stay_encrypted(self):
+        handler, request = cm.HttpsOnly(), cm.urllib.request.Request("https://a.example/")
+        self.assertEqual(handler.redirect_request(
+            request, None, 302, "", {}, "https://b.example/").full_url, "https://b.example/")
+        with self.assertRaises(cm.UpdateError):
+            handler.redirect_request(request, None, 302, "", {}, "http://b.example/")
 
     def test_archive_cannot_write_outside_its_folder(self):
         name = "escaped-%d" % os.getpid()
@@ -449,6 +480,8 @@ class Listener:
 class EndToEndTest(unittest.TestCase):
     layout = FakeController.USB
 
+    program = [PROGRAM]
+
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory()
         self.env = dict(os.environ, XDG_RUNTIME_DIR=self.folder.name,
@@ -458,7 +491,7 @@ class EndToEndTest(unittest.TestCase):
             file.write("[keyboard]\ncommand = touch %s/osk\n" % self.folder.name)
         self.pad = FakeController(self.layout)
         self.game = Listener(b"Fake Xbox Controller")
-        self.daemon = subprocess.Popen([sys.executable, PROGRAM, "run"], env=self.env,
+        self.daemon = subprocess.Popen([sys.executable] + self.program + ["run"], env=self.env,
                                        stderr=subprocess.PIPE, text=True)
         self.mouse = Listener(b"couchmouse mouse")
         self.keyboard = Listener(b"couchmouse keyboard")
@@ -623,6 +656,62 @@ class EndToEndTest(unittest.TestCase):
         time.sleep(2.5)
         self.pad.trigger(1, 1)
         self.assertEqual(self.mouse.events(), [(1, LEFT, 1)])
+
+
+# The real program, with logind's answer read from a file.
+SESSION_WRAPPER = """
+import importlib.machinery, importlib.util, os, sys
+loader = importlib.machinery.SourceFileLoader("cm", %r)
+cm = importlib.util.module_from_spec(importlib.util.spec_from_loader("cm", loader))
+loader.exec_module(cm)
+def state():
+    try:
+        return open(os.environ["XDG_RUNTIME_DIR"] + "/state").read()
+    except OSError:
+        return None
+cm.session_state = state
+cm.Daemon.SCAN = 0.3
+sys.exit(cm.main())
+""" % PROGRAM
+
+
+class SessionTest(EndToEndTest):
+    """Switching users. Runs only its own tests, not the inherited ones."""
+
+    program = ["-B", "-c", SESSION_WRAPPER]
+
+    def state(self, state):
+        with open(self.folder.name + "/state.new", "w") as file:
+            file.write(state)
+        os.replace(self.folder.name + "/state.new", self.folder.name + "/state")
+        time.sleep(1)
+
+    def click(self):
+        self.pad.trigger(1, 1)
+        self.pad.trigger(1, 0)
+        return [e[2] for e in self.mouse.events()]
+
+    def test_control_stops_while_another_user_is_at_the_screen(self):
+        self.assertEqual(self.click(), [1, 0], "works where logind isn't in use")
+        self.state("active")
+        self.pad.trigger(1, 1)
+        self.assertEqual(self.mouse.events(), [(1, LEFT, 1)])
+        self.state("online")
+        self.assertEqual(self.mouse.events(), [(1, LEFT, 0)], "held click is let go")
+        self.pad.trigger(1, 0)
+        self.assertEqual(self.click(), [])
+        self.toggle()
+        self.toggle()
+        self.assertEqual(self.click(), [], "the pause combo can't bring it back")
+        self.state("active")
+        self.assertEqual(self.click(), [1, 0])
+        self.state("closing")
+        self.assertEqual(self.daemon.wait(5), 0, "stops at logout")
+
+
+for name in dir(EndToEndTest):
+    if name.startswith("test_"):
+        setattr(SessionTest, name, None)
 
 
 class BluetoothEndToEndTest(EndToEndTest):
